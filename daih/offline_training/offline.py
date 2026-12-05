@@ -27,6 +27,7 @@ import torch
 from torch import nn
 
 from .. import inference, preprocessing, model_components
+from ..memory_storage import iter_memory_items
 from .offline_metrics import StateMetrics, finite_float
 from .offline_architecture import OfflineArchitecture
 
@@ -129,6 +130,10 @@ class OfflineConfig:
     inference_memory_capacity: int = 256
     transition_memory_capacity: int = 256
     inference_memory_old_fraction: float = 0.25
+    inference_memory_max_file_size_mb: float = 2.0
+    transition_memory_max_file_size_mb: float = 2.0
+    inference_memory_max_files: int = 64
+    transition_memory_max_files: int = 64
     include_inference_memory: bool = True
     include_transition_memory: bool = True
     temporal_precision: float | None = None
@@ -2332,6 +2337,10 @@ class OfflineTrainer(_LegacyOfflineTrainer):
         self.agent.inference_memory_capacity = int(self.config.inference_memory_capacity)
         self.agent.transition_memory_capacity = int(self.config.transition_memory_capacity)
         self.agent.inference_memory_old_fraction = float(self.config.inference_memory_old_fraction)
+        self.agent.inference_memory_max_file_size_mb = float(self.config.inference_memory_max_file_size_mb)
+        self.agent.transition_memory_max_file_size_mb = float(self.config.transition_memory_max_file_size_mb)
+        self.agent.inference_memory_max_files = int(self.config.inference_memory_max_files)
+        self.agent.transition_memory_max_files = int(self.config.transition_memory_max_files)
         self.macro_phase = 1
         self.top_k = max(1, int(self.config.initial_top_k))
         self._hierarchical_history = deque(maxlen=max(3, self.config.macro_patience))
@@ -2372,6 +2381,10 @@ class OfflineTrainer(_LegacyOfflineTrainer):
             raise ValueError("inference_memory_capacity must be >= 1.")
         if int(self.config.transition_memory_capacity) < 1:
             raise ValueError("transition_memory_capacity must be >= 1.")
+        if float(self.config.inference_memory_max_file_size_mb) <= 0 or float(self.config.transition_memory_max_file_size_mb) <= 0:
+            raise ValueError("Memory shard size limits must be strictly positive.")
+        if int(self.config.inference_memory_max_files) < 1 or int(self.config.transition_memory_max_files) < 1:
+            raise ValueError("Memory max-file limits must be >= 1.")
         if not 0.0 <= float(self.config.inference_memory_old_fraction) < 1.0:
             raise ValueError("inference_memory_old_fraction must be in [0, 1).")
         if self.config.temporal_precision is not None and float(self.config.temporal_precision) <= 0:
@@ -2620,29 +2633,11 @@ class OfflineTrainer(_LegacyOfflineTrainer):
                            "precision_hierarchical": hp, "precision_temporal": tp}
 
     def _load_inference_memory(self):
-        """Return observation records with their recording-time architecture metadata."""
+        """Load legacy records and bounded shards one file at a time."""
         if not self.config.include_inference_memory:
             return []
-        path = Path(self.config.inference_memory_path)
-        if not path.exists():
-            return []
-        try:
-            try:
-                payload = torch.load(path, map_location="cpu", weights_only=False)
-            except TypeError:
-                payload = torch.load(path, map_location="cpu")
-        except Exception:
-            return []
-        if isinstance(payload, dict):
-            items = payload.get("observations", payload.get("frames", []))
-        elif isinstance(payload, list):
-            items = payload
-        else:
-            items = []
         records = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
+        for item in iter_memory_items(self.config.inference_memory_path, "observations"):
             if isinstance(item.get("observation"), dict):
                 records.append({
                     "observation": deepcopy(item["observation"]),
@@ -2650,7 +2645,6 @@ class OfflineTrainer(_LegacyOfflineTrainer):
                     "surprise": item.get("surprise"),
                 })
             else:
-                # Legacy raw-observation records have no architecture metadata.
                 records.append({"observation": deepcopy(item), "architecture": None,
                                 "surprise": None})
         return records
@@ -2680,27 +2674,17 @@ class OfflineTrainer(_LegacyOfflineTrainer):
         return compatible
 
     def _load_transition_memory(self):
+        """Read transition shards sequentially; only the bounded replay set is retained."""
         if not self.config.include_transition_memory:
             return []
-        path = Path(self.config.transition_memory_path)
-        if not path.exists():
-            return []
-        try:
-            try:
-                payload = torch.load(path, map_location="cpu", weights_only=False)
-            except TypeError:
-                payload = torch.load(path, map_location="cpu")
-        except Exception:
-            return []
-        if isinstance(payload, dict):
-            items = payload.get("transitions", [])
-        elif isinstance(payload, list):
-            items = payload
-        else:
-            items = []
-        return [deepcopy(item) for item in items if isinstance(item, dict)
-                and isinstance(item.get("initial_state"), dict)
-                and isinstance(item.get("next_state"), dict)]
+        return [
+            deepcopy(item) for item in iter_memory_items(
+                self.config.transition_memory_path, "transitions"
+            )
+            if isinstance(item, dict)
+            and isinstance(item.get("initial_state"), dict)
+            and isinstance(item.get("next_state"), dict)
+        ]
 
     def _merge_inference_memory(self, new_frames):
         """Phase I reader: observation memory only, with component-wise compatibility masks."""
@@ -3543,6 +3527,10 @@ class OfflineTrainer(_LegacyOfflineTrainer):
         self.agent.inference_memory_capacity = int(self.config.inference_memory_capacity)
         self.agent.transition_memory_capacity = int(self.config.transition_memory_capacity)
         self.agent.inference_memory_old_fraction = float(self.config.inference_memory_old_fraction)
+        self.agent.inference_memory_max_file_size_mb = float(self.config.inference_memory_max_file_size_mb)
+        self.agent.transition_memory_max_file_size_mb = float(self.config.transition_memory_max_file_size_mb)
+        self.agent.inference_memory_max_files = int(self.config.inference_memory_max_files)
+        self.agent.transition_memory_max_files = int(self.config.transition_memory_max_files)
         if self.agent.navigator is None:
             raise RuntimeError("Call Agent_DAIH.model() before training_offline().")
         if self.config.train_motor and motor_fn is None:

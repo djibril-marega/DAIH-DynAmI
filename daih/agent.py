@@ -1,10 +1,12 @@
 import torch
 from . import utils, model, preprocessing, inference, model_components
+from .memory_storage import append_memory_item
 import math
 import copy
 from pathlib import Path
 import os
 import tempfile
+import warnings
 
 
 # Deep Active Inference Hybride Framework with Dynamic Planning Horizon
@@ -99,6 +101,11 @@ class Agent_DAIH:
         self.inference_memory_capacity = 256
         self.transition_memory_capacity = 256
         self.inference_memory_old_fraction = 0.25
+        self.inference_memory_max_file_size_mb = 2.0
+        self.transition_memory_max_file_size_mb = 2.0
+        self.inference_memory_max_files = 64
+        self.transition_memory_max_files = 64
+        self._last_memory_storage_warning = None
         self.initial_top_k = 1
         self._pending_transition = None
         self._last_inference_free_energy = {}
@@ -238,37 +245,33 @@ class Agent_DAIH:
             return {}
 
     def _retain_memory_item(self, path, key, item, capacity):
-        """Keep a bounded sample while preserving independent memory metadata."""
-        payload = self._load_memory_payload(path)
-        items = payload.get(key, payload.get("_legacy_items", []))
-        items = items if isinstance(items, list) else []
-        payload.pop("_legacy_items", None)
-        capacity = max(1, int(capacity))
-        old_fraction = min(
-            .95, max(0., float(self.inference_memory_old_fraction))
+        """Append to bounded shards; old records are evicted when a cap is reached."""
+        is_observation = key == "observations"
+        size_mb = (
+            self.inference_memory_max_file_size_mb if is_observation
+            else self.transition_memory_max_file_size_mb
         )
-        old_quota = min(len(items), int(round(capacity * old_fraction)))
-        recent_quota = max(0, capacity - old_quota - 1)
-        older_pool = items[:-recent_quota] if recent_quota else items
-
-        if old_quota and older_pool:
-            if old_quota == 1:
-                retained_old = [older_pool[0]]
-            else:
-                indices = [
-                    round(i * (len(older_pool) - 1) / (old_quota - 1))
-                    for i in range(old_quota)
-                ]
-                retained_old = [older_pool[i] for i in indices]
-        else:
-            retained_old = []
-
-        recent = items[-recent_quota:] if recent_quota else []
-        merged = (retained_old + recent + [copy.deepcopy(item)])[-capacity:]
-        payload[key] = merged
-        payload["version"] = max(3, int(payload.get("version", 0) or 0))
-        payload["capacity"] = capacity
-        self._atomic_torch_save(payload, path)
+        max_files = (
+            self.inference_memory_max_files if is_observation
+            else self.transition_memory_max_files
+        )
+        try:
+            result = append_memory_item(
+                path,
+                key,
+                copy.deepcopy(item),
+                capacity=capacity,
+                max_file_size_bytes=int(float(size_mb) * 1024 * 1024),
+                max_files=max_files,
+            )
+            self._last_memory_storage_warning = None
+            return result
+        except ValueError as exc:
+            # Do not silently truncate an oversized observation/transition, and
+            # do not let an optional replay-memory write stop online inference.
+            self._last_memory_storage_warning = str(exc)
+            warnings.warn(str(exc), RuntimeWarning, stacklevel=2)
+            return {"stored": False, "warning": str(exc)}
 
     def _accumulate_online_free_energy(self, free_energy):
         """Persist the mean-reference accumulator independently of bounded retention."""
@@ -292,7 +295,6 @@ class Agent_DAIH:
         stats["mean"] = stats["sum"] / max(1, stats["count"])
         stats["last"] = value
         payload["online_free_energy_stats"] = stats
-        payload.setdefault("observations", [])
         payload["version"] = max(3, int(payload.get("version", 0) or 0))
         payload["capacity"] = int(self.inference_memory_capacity)
         self._atomic_torch_save(payload, path)

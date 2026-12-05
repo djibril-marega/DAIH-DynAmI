@@ -1021,3 +1021,31 @@ works on active inference, dynamic planning, and sophisticated inference:
 **DAIH-DynAmI**: an experimental hybrid active inference framework
 combining online inference, amortized policy generation, reflex motor
 control, and offline architectural learning.
+
+## Persistent online memory (sharded storage)
+
+DAIH stores online observations and state transitions in separate shard folders
+next to the configured legacy memory paths:
+
+- `offline_artifacts/observation_memory/observations_XXXXXX.pt`
+- `offline_artifacts/transition_memory/transitions_XXXXXX.pt`
+
+The default limits are 2 MiB per shard, at most 64 shards per memory, and 256
+records per memory. When a limit is reached, the oldest stored records/shards are
+evicted so storage remains bounded. A single record larger than the configured
+shard limit is not truncated: DAIH emits a `RuntimeWarning` and skips that memory
+write, while allowing online inference to continue. Legacy monolithic `.pt`
+memories are migrated to shards on the next memory append; online free-energy
+statistics remain in the legacy path as small metadata.
+
+These limits can be changed through `OfflineConfig`:
+
+- `inference_memory_max_file_size_mb` (default `2.0`)
+- `transition_memory_max_file_size_mb` (default `2.0`)
+- `inference_memory_max_files` (default `64`)
+- `transition_memory_max_files` (default `64`)
+- `inference_memory_capacity` and `transition_memory_capacity` (default `256` each)
+
+Offline loading reads each shard independently and retains only the configured
+bounded replay set. The existing `model_batch_size` setting continues to control
+chunk sizes used during model processing.
