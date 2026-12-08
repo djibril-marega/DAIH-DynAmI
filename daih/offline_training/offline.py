@@ -114,6 +114,9 @@ class OfflineConfig:
     divergence_tolerance: float = 0.05
     initial_top_k: int = 1
     top_k_step: int = 1
+    # Optional runtime pin. None keeps the adaptive Top-K controller unchanged.
+    # An integer fixes K exactly and disables automatic progression for this run.
+    top_k_override: int | None = None
     temporal_horizon: int = 8  # Legacy compatibility only; Dreamer H comes from policy sequence length.
     temporal_loss_weight: float = 1.0
     policy_precision_min: float = 1e-9
@@ -2342,7 +2345,11 @@ class OfflineTrainer(_LegacyOfflineTrainer):
         self.agent.inference_memory_max_files = int(self.config.inference_memory_max_files)
         self.agent.transition_memory_max_files = int(self.config.transition_memory_max_files)
         self.macro_phase = 1
-        self.top_k = max(1, int(self.config.initial_top_k))
+        self.top_k = (
+            max(1, int(self.config.top_k_override))
+            if self.config.top_k_override is not None
+            else max(1, int(self.config.initial_top_k))
+        )
         self._hierarchical_history = deque(maxlen=max(3, self.config.macro_patience))
         self._temporal_history = deque(maxlen=max(3, self.config.macro_patience))
         self._hierarchical_done = False
@@ -2375,6 +2382,8 @@ class OfflineTrainer(_LegacyOfflineTrainer):
             raise ValueError("Macro-phase tolerances must be non-negative and divergence_tolerance positive.")
         if self.config.initial_top_k < 1 or self.config.top_k_step < 1:
             raise ValueError("initial_top_k and top_k_step must be >= 1.")
+        if self.config.top_k_override is not None and int(self.config.top_k_override) < 1:
+            raise ValueError("top_k_override must be >= 1 when provided.")
         if self.config.temporal_loss_weight < 0:
             raise ValueError("temporal_loss_weight must be non-negative.")
         if int(self.config.inference_memory_capacity) < 1:
@@ -2422,10 +2431,19 @@ class OfflineTrainer(_LegacyOfflineTrainer):
         return state
 
     def load_state_dict(self, state: dict) -> None:
+        # A caller-supplied override must win over both the checkpoint config and
+        # the saved macro-controller value. Without an override, restore the
+        # checkpoint's current K and resume its adaptive progression as before.
+        requested_top_k_override = self.config.top_k_override
         super().load_state_dict(state)
         macro = state.get("macro_controller", {})
         self.macro_phase = int(macro.get("macro_phase", 1))
-        self.top_k = max(1, int(macro.get("top_k", self.config.initial_top_k)))
+        if requested_top_k_override is not None:
+            self.config.top_k_override = int(requested_top_k_override)
+            self.top_k = int(requested_top_k_override)
+        else:
+            self.config.top_k_override = None
+            self.top_k = max(1, int(macro.get("top_k", self.config.initial_top_k)))
         self._hierarchical_history = deque(
             macro.get("hierarchical_history", []),
             maxlen=max(3, self.config.macro_patience),
@@ -3676,12 +3694,19 @@ class OfflineTrainer(_LegacyOfflineTrainer):
             top_k_progression["residual_offline_minus_online"] = residual
             top_k_progression["advanced"] = advanced
             top_k_progression["top_k_before"] = int(self.top_k)
-            if advanced:
-                max_k = max(
-                    int(self.config.inference_memory_capacity),
-                    int(self.config.transition_memory_capacity),
-                )
-                self.top_k = min(max_k, int(self.top_k) + int(self.config.top_k_step))
+            if self.config.top_k_override is not None:
+                # Explicit user choice: keep K fixed, even when the adaptive
+                # controller would otherwise increase it.
+                top_k_progression["manual_override"] = True
+                top_k_progression["advanced"] = False
+            else:
+                top_k_progression["manual_override"] = False
+                if advanced:
+                    max_k = max(
+                        int(self.config.inference_memory_capacity),
+                        int(self.config.transition_memory_capacity),
+                    )
+                    self.top_k = min(max_k, int(self.top_k) + int(self.config.top_k_step))
             top_k_progression["top_k_after"] = int(self.top_k)
         top_k_info["progression_reference"] = top_k_progression
 

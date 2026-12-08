@@ -709,11 +709,17 @@ Phase I optimizes the shared `WorldGenerativeModel` using observation memory.
     free-energy objective.
 5.  Evaluate the hierarchical objective and record its history.
 
-The Top-K value can increase as the offline process compares the
-current offline free energy with the mean free energy accumulated during
+By default, the Top-K value can increase as the offline process compares
+the current offline free energy with the mean free energy accumulated during
 online inference. This allows the training set to expand progressively
 when the offline result remains above the online reference by more than
 the configured global precision.
+
+An optional `top_k_override` pins Top-K to a manually chosen value. When it
+is set to a positive integer, that exact K takes precedence over the initial
+and checkpoint-restored values, and automatic Top-K progression is disabled
+for that run. When it is `None` (the default), DAIH keeps its existing
+behavior: restore the checkpoint's current K and continue adaptive progression.
 
 ### Phase II — Temporal Predictions
 
@@ -861,6 +867,8 @@ config = OfflineConfig(
     transition_memory_capacity=256,
     initial_top_k=1,
     top_k_step=1,
+    # Optional: pin K to 20. Use None (default) for adaptive behavior.
+    top_k_override=20,
     macro_patience=5,
     macro_relative_tolerance=1e-3,
     global_precision=1e-3,
@@ -939,6 +947,7 @@ The principal `OfflineConfig` defaults include:
 | `temporal_precision` | `None` | Optional temporal objective precision; defaults to `global_precision`. |
 | `initial_top_k` | `1` | Initial number of surprising records selected. |
 | `top_k_step` | `1` | Top-K increment when the online/offline free-energy criterion is met. |
+| `top_k_override` | `None` | Optional manual K. A positive integer fixes K and disables automatic progression; `None` preserves adaptive/checkpoint behavior. |
 | `inference_memory_capacity` | `256` | Maximum retained observation records. |
 | `transition_memory_capacity` | `256` | Maximum retained transition records. |
 | `enable_structural_phase` | `True` | Enables Phase III. |
