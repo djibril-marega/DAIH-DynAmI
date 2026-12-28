@@ -3,1058 +3,570 @@
 **Deep Active Inference Hybrid Framework with Dynamic Planning Horizon
 and Amortized Active Inference**
 
-DAIH-DynAmI is an experimental hybrid active inference framework. It
-combines continuous belief updating, prediction of action consequences,
-amortized policy generation, reflex motor control, and a dedicated offline
-learning process. Its guiding principle is to find actions that are
-sufficiently consistent with the internal model within a limited
-computational budget, rather than exhaustively exploring every possible
-policy.
+DAIH is an experimental PyTorch agent architecture for deep active inference. This version combines a hierarchical graph-based generative model, continuous belief inference, sampled policy evaluation over a bounded prediction horizon, gradient-based motor control, and a dedicated offline learning process. Its guiding principle is to find actions that are sufficiently consistent with the agent's generative model within a limited computational budget, rather than exhaustively exploring every possible policy.
 
-> **Project status:** implemented prototype under testing and validation.
-> The online inference pipeline and the offline learning architecture are
-> implemented in the codebase. The project remains experimental: numerical
-> behavior, learning stability, and the effects of automatic architectural
-> changes must be evaluated in the target environment.
+> **Project status:** research prototype under testing and validation. The online inference pipeline and the offline learning architecture are implemented in the codebase. Numerical behavior, inference quality, learning stability, and the effects of automatic architectural changes must still be evaluated in the target environment.
 
 ## Table of Contents
 
--   [Objectives](#objectives)
--   [Model Principles](#model-principles)
--   [Software Architecture](#software-architecture)
--   [Part I — Online Inference](#part-i--online-inference)
-    -   [Preprocessing and Output Mapping](#preprocessing-and-output-mapping)
-    -   [Inference and Belief Updating](#inference-and-belief-updating)
-    -   [Policy Selection](#policy-selection)
-    -   [Reflex Motor Control](#reflex-motor-control)
-    -   [Observation Groups and Vector Observations](#observation-groups-and-vector-observations)
-    -   [Model Configuration](#model-configuration)
-    -   [Running Inference](#running-inference)
--   [Part II — Offline Learning](#part-ii--offline-learning)
-    -   [Purpose and Data Memories](#purpose-and-data-memories)
-    -   [The Three Offline Phases](#the-three-offline-phases)
-    -   [Architecture Adaptation](#architecture-adaptation)
-    -   [Compatibility After Restructuring](#compatibility-after-restructuring)
-    -   [Offline Configuration and Execution](#offline-configuration-and-execution)
-    -   [Checkpoints and Reports](#checkpoints-and-reports)
--   [Main Parameters](#main-parameters)
--   [Limitations and Items to Verify](#limitations-and-items-to-verify)
--   [Additional Documentation](#additional-documentation)
--   [License and Citation](#license-and-citation)
+- [Objectives](#objectives)
+- [Model Principles](#model-principles)
+  - [Generative model](#generative-model)
+  - [World-model information elements](#world-model-information-elements)
+  - [Hierarchical internal states](#hierarchical-internal-states)
+  - [Generalized matrix-normal beliefs](#generalized-matrix-normal-beliefs)
+  - [Preference model](#preference-model)
+- [Software Architecture](#software-architecture)
+- [Part I — Online Inference](#part-i--online-inference)
+  - [Observation and State Initialization](#observation-and-state-initialization)
+  - [Preprocessing and Missing Observations](#preprocessing-and-missing-observations)
+  - [Inference and Belief Updating](#inference-and-belief-updating)
+  - [Variational Free Energy](#variational-free-energy)
+  - [Policy Selection](#policy-selection)
+  - [Expected Free Energy](#expected-free-energy)
+  - [Prediction Horizon and Stopping Conditions](#prediction-horizon-and-stopping-conditions)
+  - [Reflex Motor Control](#reflex-motor-control)
+  - [Running Online Inference](#running-online-inference)
+- [Part II — Offline Learning](#part-ii--offline-learning)
+  - [Purpose and Sequence Memories](#purpose-and-sequence-memories)
+  - [Sequence Replay and Free-Energy Minimization](#sequence-replay-and-free-energy-minimization)
+  - [Taylor-Score Pruning](#taylor-score-pruning)
+  - [Structural Expansion](#structural-expansion)
+  - [Graph Reconstruction After Expansion](#graph-reconstruction-after-expansion)
+  - [Offline Configuration and Execution](#offline-configuration-and-execution)
+- [Main Parameters](#main-parameters)
+- [Main Implementation Modules](#main-implementation-modules)
+- [Installation and Execution](#installation-and-execution)
+- [Limitations and Items to Verify](#limitations-and-items-to-verify)
+- [Theoretical Background and References](#theoretical-background-and-references)
+- [License and Citation](#license-and-citation)
 
 ## Objectives
 
 The project explores an agent architecture based on the following ideas:
 
-1.  **Continuous perceptual inference:** adjust beliefs to reduce
-    discrepancies between observations and predictions from the generative
-    model.
-2.  **Hierarchical states:** organize states through explicit dependencies
-    and layer metadata.
-3.  **Generalized coordinates of motion:** represent a state and its time
-    derivatives within a single structure.
-4.  **Amortized decision-making:** use policy-generating functions to
-    propose candidates without systematically traversing the entire policy
-    space.
-5.  **Critical evaluation:** simulate the predicted consequences of a
-    policy and compare its expected score with its reevaluated score.
-6.  **Fast motor control:** adjust motor outputs using gradient descent on
-    variational free energy.
-7.  **Offline model learning:** use memories collected during inference to
-    optimize hierarchical predictions, temporal predictions, and the
-    architecture itself.
+1. **Continuous perceptual inference:** adjust beliefs to reduce discrepancies between observations and predictions from the generative model.
+2. **Hierarchical internal states:** organize latent states through explicit dependencies and layer metadata, allowing higher levels to provide predictions to lower levels.
+3. **Generalized state representations:** represent multiple generalized-motion coordinates in a structured state distribution.
+4. **Amortized decision-making:** generate a bounded set of candidate policy continuations instead of systematically traversing the entire policy space.
+5. **Predictive evaluation:** simulate the consequences of candidate continuations and evaluate them using expected free energy.
+6. **Fast motor control:** derive motor commands from gradients of variational free energy with respect to motor/proprioceptive observations.
+7. **Offline model learning:** replay sequences collected during interaction, optimize the generative model, prune parameters with low estimated influence, and expand model capacity when learning stagnates.
 
-The design hypothesis is that an agent operating in a dynamic environment
-must make decisions on time and with limited resources. A sufficiently good
-and consistent solution may be preferable to a more expensive exhaustive
-search.
+The central design hypothesis is that an agent operating in a dynamic environment must make decisions under time and computational constraints. A sufficiently good and internally consistent solution may be preferable to an expensive exhaustive search. The implementation therefore separates interaction-time inference from offline optimization.
 
 ## Model Principles
 
 ### Generative model
 
-The model is described in terms of states and associated functions:
+The model is described through latent states, observations, and functions associated with the graph:
 
--   `f`: state transition or temporal prediction;
--   `g`: prediction of observations from states;
--   `p`: policy generation;
--   `V`: cost or value associated with a temporal transition;
--   `parents`: explicit hierarchical dependencies;
--   `layer`: temporal update-level metadata.
+- `f`: temporal prediction of internal states;
+- `g`: hierarchical prediction of observations or child-level quantities from states;
+- `p`: policy-related generation/evaluation components;
+- `V`: preference/value contribution used by expected-free-energy evaluation;
+- `parents` and child links: explicit hierarchical dependencies;
+- `layer`: metadata identifying the level of a state group in the hierarchy.
 
-Actions and observations are declared as groups. A group can contain
-several scalar nodes, or it can declare one vector-valued observation.
-The graph stores the individual nodes and their group metadata. The
-functions named in the configuration are references: their execution is
-handled by the model engine, not by graph construction alone.
+The current implementation uses `HierarchicalGraphRSSM` in `generative_model.py`. It combines multilayer perceptron adapters, GraphSAGE graph operations, and GRU temporal memory. The model provides temporal predictions (`pred_futur`) and downward hierarchical predictions (`pred_hier`). The graph is built from observation and state templates; graph construction and neural computation are separate responsibilities.
 
-### Generalized coordinates of motion
+The names above describe conceptual roles. They should not be interpreted as evidence that every mathematical formulation in the theoretical literature is reproduced identically by the implementation.
 
-A state can be represented by several derivative orders:
+### World-model information elements
 
-$$
-\tilde{\mu} =
-\begin{bmatrix}
-\mu^{(0)} \\
-\mu^{(1)} \\
-\vdots \\
-\mu^{(n)}
-\end{bmatrix}
-$$
+The current code distinguishes three main kinds of information:
 
-The conceptual dynamics of a generalized coordinate are:
+1. **Observations:** sensory modalities represented as scalar or fixed-size one-dimensional tensors.
+2. **Motor observations:** observation modalities marked with `is_motor=True`. They represent motor/proprioceptive feedback and are used as differentiable variables when extracting motor commands.
+3. **Internal states:** grouped latent variables arranged in hierarchical layers. They encode the agent's internal representation of observations and their temporal dynamics.
 
-$$
-\mu^{(i)}_{t+\Delta t} \approx \mu^{(i)}_t + \left( D\mu^{(i)}_t - \frac{\partial F}{\partial \mu^{(i)}_t} \right)\Delta t
-$$
+An observation modality is described by `ObservationModality` in `observation.py`. It stores static modality metadata such as its shape, nominal precision, unavailable-sensor precision, and motor flag. It does not store a time-varying observation value.
 
-where $D\mu^{(i)}$ denotes the internal dynamic transition function `f`
-that predicts the next derivative order from the generalized state. The
-final derivative order is structurally closed by setting its subsequent
-velocity to zero. Tensor shapes, padding, and their spatial interpretation
-must remain consistent across the functions that prepare inputs,
-calculate $F$, and perform updates.
+### Hierarchical internal states
 
-For a state with three orders, the temporal error term can be written as:
+The world model is initialized with `init_observations(...)` and `init_world_states(...)` from `model.py`.
 
-$$
-\begin{bmatrix}
-\dot{\mu}_0 + \mu_1 - x_1 \\
-\dot{\mu}_1 + \mu_2 - x_2 \\
-\dot{\mu}_2 - x_3
-\end{bmatrix}
-$$
+Each state layer contains named groups. A group specifies its state size, the number of generalized-motion coordinates (`cgm_size`), and optionally its child dependencies. A child can refer either to an observation group or to a group in a lower state layer. This makes the hierarchy explicit in the configuration rather than relying only on tensor ordering.
 
-where the $x_i$ elements represent the top-down target values projected
-from the generative function `g` of the parent layer, serving as the
-hierarchical prior for the current state's internal dynamics according
-to the model's convention.
+The first state layer (`layer_1`) is the sensory-level representation. The preference model receives predicted `layer_1` states. Motor observations are connected through the observation hierarchy like other observation modalities, while their `is_motor` flag enables the motor-command path.
+
+The graph builder derives graph indices, node relationships, and the topology consumed by the generative model. When the architecture changes during offline learning, the graph must be rebuilt so that graph indices and neural adapters remain synchronized.
+
+### Generalized matrix-normal beliefs
+
+The implementation represents state beliefs with `GeneralizedMatrixNormal` in `state.py`. Its mean `mu` is matrix-valued and is accompanied by row and column covariance structures. The generalized-motion coordinate dimension is represented along the final dimension.
+
+This distribution is used by the belief-update routines to represent uncertainty over state values. The covariance factors are not arbitrary unconstrained matrices: the update code projects covariance-related quantities back to symmetric positive-definite matrices and synchronizes their Cholesky factors. These constraints are important because subsequent sampling and uncertainty calculations depend on valid covariance structures.
+
+The exact dimensions of a belief are determined by the state group's configured size and generalized-coordinate size. The initialization functions and graph/model adapters must agree on those dimensions.
+
+### Preference model
+
+The current implementation exposes a user-defined preference interface through `BasePreferenceModel` in `preference_model.py`. The included `ExampleTargetPreference` provides an example in which states closer to a target receive a higher preference score.
+
+The agent's expected-free-energy calculation uses the preference-model output as the value term `V`. This interface means that preference semantics are supplied by the application or by a concrete preference-model implementation; they are not hard-coded as one universal objective. The returned value must have the shape and optimization direction expected by the scoring code.
 
 ## Software Architecture
 
-The main code defines the `Agent_DAIH` class. It relies on specialized
-modules.
+The main entry point is the `Agent_DAIH` class in `agent.py`. It coordinates model initialization, online inference, policy selection, motor-command extraction, and access to offline learning. The implementation is divided into the following modules:
 
-  -----------------------------------------------------------------------
-  Module / component                  General responsibility
-  ----------------------------------- -----------------------------------
-  `Agent_DAIH`                        Coordinates model initialization,
-                                      inference, decision-making, motor
-                                      commands, memory collection, and
-                                      access to offline training.
-
-  `model`                             Validates the configuration,
-                                      initializes distributions and
-                                      numerical bounds, and builds the
-                                      graph.
-
-  `graph`                             Builds the state/action/observation
-                                      graph and provides graph navigation.
-
-  `preprocessing`                     Prepares state inputs and quantities
-                                      required for the $F$ and $G$
-                                      calculations, including observation
-                                      groups and vector observations.
-
-  `inference`                         Provides belief updates,
-                                      differentiation, error calculation,
-                                      missing-observation handling, and
-                                      precision management.
-
-  `world_generative_model`                       Executes the shared generative
-                                      neural model.
-
-  `model_components`                  Produces policy candidates and
-                                      supports their evaluation.
-
-  `policy_generator`                  Provides policy-generation
-                                      components.
-
-  `utils`                              Groups utilities, including
-                                      gradient-descent updates and action
-                                      initialization.
-
-  `offline_training/offline.py`       Implements the offline learning
-                                      controller and optimization phases.
-
-  `offline_training/offline_architecture.py`
-                                      Applies and validates structural
-                                      changes to the model.
-
-  `offline_training/persistence.py`   Saves and restores deployable agent
-                                      checkpoints.
-
-  -----------------------------------------------------------------------
+| Module / component | General responsibility |
+|---|---|
+| `Agent_DAIH` (`agent.py`) | Coordinates online inference, policy selection, free-energy evaluation, motor commands, and the offline-learning entry point. |
+| `model.py` | Validates and initializes observation modalities and hierarchical state templates. |
+| `observation.py` | Defines the static descriptor for an observation modality, including shape, precision, and motor metadata. |
+| `state.py` | Defines the `GeneralizedMatrixNormal` state-belief distribution. |
+| `generative_model.py` | Implements `HierarchicalGraphRSSM`, its MLP adapters, GraphSAGE graph operations, GRU temporal memory, and hierarchical/temporal predictions. |
+| `graph_builder.py` | Builds and rebuilds graph topology, graph indices, adapters, and graph-related structures after architecture changes. |
+| `preprocessing.py` | Prepares observations and state-related quantities, handles missing values, and computes quantities needed by inference. |
+| `belief.py` | Provides gradient activation, Euler-style belief updates, covariance constraints, and precision updates. |
+| `policy.py` | Handles policy candidate-pool sizing, simulation copies, expected-free-energy scoring, and rollout stopping conditions. |
+| `preference_model.py` | Defines the preference-model interface and an example target preference. |
+| `offline_learning.py` | Replays sequences, optimizes model parameters, validates performance, prunes parameters, and performs structural expansion. |
+| `test.py` | Provides an end-to-end example of model construction, online inference, and offline learning. |
 
 # Part I — Online Inference
 
-Online inference is the interaction-time process. It receives observations,
-updates beliefs, adjusts motor outputs where applicable, selects a policy,
-and records experience for later offline learning. Offline optimization
-is a separate process described in Part II.
+Online inference is the interaction-time process. It receives observations, updates state beliefs, evaluates candidate policy continuations, derives motor commands where applicable, and returns quantities that the application can use to act. Experience can subsequently be collected into sequences for the separate offline-learning process described in Part II.
 
-## Preprocessing and Output Mapping
+## Observation and State Initialization
 
-The preprocessing layer bridges the graph representation and the
-`WorldGenerativeModel.forward()` interface. It prepares the current state, its
-identifiers, the function type, optional action information, and any
-function-specific parameters.
+The initialization process has two stages. First, observation modalities are declared. Second, hierarchical state groups are declared and linked to observations or lower-level state groups.
 
-### Preparing WorldGenerativeModel inputs
+### Defining observation modalities
 
-`prepare_world_generative_model_inputs(...)` builds a keyword-argument dictionary.
-The state must exist in `inputs_map`, and its identifier is obtained from
-its position in `states_list`:
+`init_observations(...)` receives a mapping from modality names to their tensor sizes or to dictionaries containing modality options. A basic modality can be declared with a `torch.Size`. A modality requiring additional configuration can specify a `size`, a precision, and the `is_motor` flag.
 
-$$
-\mathrm{state\_id} = \mathrm{index}(\mathrm{state\_name}) + 1
-$$
+For example:
 
-The layer identifier is obtained from
-`navigator.get_state_layer(state_name)`. The common arguments are:
+```python
+import torch
+from model import init_observations, init_world_states
 
--   `state`: current state value from `inputs_map`;
--   `state_id`: one-based position of the state in `states_list`;
--   `layer_id`: layer returned by the graph navigator;
--   `function_type`: one of the model function types.
+observations_config = {
+    "image": torch.Size([600]),
+    "position": torch.Size([2]),
+    "motor_feedback": {
+        "size": torch.Size([2]),
+        "precision": torch.tensor([5.0, 5.0]),
+        "is_motor": True,
+    },
+}
 
-Actions are detected from the declared `input_names`. A name is treated as
-an action when it is an individual action node or an action group
-recognized by `navigator.get_actions_by_group(...)`. The corresponding
-value must exist in `inputs_map`.
+observations_template = init_observations(observations_config)
+```
 
-`WorldGenerativeModel.forward()` accepts at most one action argument: either one
-individual action or one action group. If more than one action or group is
-detected, preprocessing raises an error. The action value is passed under
-the `action` keyword.
+The example declares one 600-element observation, one two-element position observation, and one two-element motor-feedback observation. The motor flag does not change the modality into a separate state type; it marks the observation for the motor-command extraction path.
 
-Optional parameters such as `max_steps` and `deterministic` are forwarded
-only when they are declared in `input_names` and present in `inputs_map`.
+### Defining hierarchical state groups
 
-Function-specific arguments are prepared as follows:
+A state configuration is organized by layer and group. The following example creates a sensory group in the first layer and a context group in the second layer:
 
-  -----------------------------------------------------------------------
-  Function type   Additional argument
-  -------------   -------------------------------------------------------
-  `g`             `output_shape`, calculated from observational and
-                  hierarchical children of the state
-  `V`             `output_shape = (1, 1)`
-  `p`             `temperature`, read from
-                  `inputs_map[f"error_{state_name}"]`
-  `f`             No additional argument is added by this preprocessing
-                  function
-  -----------------------------------------------------------------------
+```python
+world_states_config = {
+    "layer_1": {
+        "layer": 1,
+        "groups": {
+            "sensory": {
+                "state_size": 2,
+                "cgm_size": 3,
+                "children": [
+                    {"layer_name": "observation", "group_name": "image"},
+                    {"layer_name": "observation", "group_name": "position"},
+                    {"layer_name": "observation", "group_name": "motor_feedback"},
+                ],
+            }
+        },
+    },
+    "layer_2": {
+        "layer": 2,
+        "groups": {
+            "context": {
+                "state_size": 2,
+                "cgm_size": 2,
+                "children": [
+                    {"layer_name": "layer_1", "group_name": "sensory"}
+                ],
+            }
+        },
+    },
+}
 
-### Computing output dimensions
+states_template = init_world_states(
+    world_states_config,
+    observations=observations_template,
+)
+```
 
-`get_distribution_width(distribution)` determines how many columns a
-distribution represents. A scalar `Normal` distribution has an empty
-`event_shape` and therefore represents one column. A multivariate
-distribution uses the product of its event dimensions:
+A group can infer its row count from its children when the configuration permits it. The exact shape constraints are enforced by the initialization functions. In particular, the declared state dimensions, generalized-coordinate dimensions, child dimensions, and adapter dimensions must remain compatible.
 
-$$
-w(d) =
-\begin{cases}
-1 & \text{if } \mathrm{event\_shape}(d) = () \\
-\displaystyle\prod_{k=1}^{m} s_k
-& \text{if } \mathrm{event\_shape}(d) = (s_1,\ldots,s_m)
-\end{cases}
-$$
+## Preprocessing and Missing Observations
 
-The product is implemented with `math.prod(event_shape)`.
+Preprocessing connects the application's observation dictionary and the initialized templates to the generative-model and inference interfaces. It prepares tensors and precision values in the forms expected by the model.
 
-`get_output_shape(...)` examines the children of the current state and
-separates them by connection type. Observation children contribute their
-declared dimensions; hierarchical children contribute the widths of their
-distributions in `Q_`; action children are ignored when calculating the
-output shape. Contributing child dimensions must have compatible row
-counts. The resulting shape concatenates their columns:
+### Unavailable observations
 
-$$
-\mathrm{output\_shape} =
-\left(R,\sum_{i=1}^{n} C_i\right)
-$$
+An unavailable observation can be supplied as `None`. The preprocessing layer substitutes a zero-valued tensor and lowers its precision to the modality's `unavailable_precision`, so that the placeholder has little influence on inference.
 
-An error is raised when no child contributes to the dimensions, a
-referenced child is missing from `Q_`, distributions have inconsistent
-widths, or contributing children have incompatible row counts.
+For vector observations, `NaN` values are handled element-wise. Masked entries are replaced with zero and assigned the unavailable precision, while valid elements retain their configured precision. This permits partial vector observations without treating the entire modality as missing.
 
-### Mapping function outputs
+The replacement value is not intended to be interpreted as a real sensory measurement. Its reduced precision is what limits its contribution to the inference objective.
 
-`map_outputs(output_names, output, navigator)` maps a function result to
-the names declared in the graph.
+### Precision and observation influence
 
--   With no declared output names, the function must return `None`;
-    otherwise an error is raised.
--   With exactly one output name, the complete returned object is mapped
-    to that name unchanged. This is the state-output convention.
--   With multiple output names, outputs are mapped in declared order.
-    Individual observations and observation groups are expanded according
-    to their dimensions.
+Observation precision controls the influence of prediction errors in the free-energy calculation. Higher precision gives a discrepancy greater weight; unavailable or masked values receive a reduced precision. Precision configuration therefore affects both belief inference and stopping logic that uses precision-weighted observation-prediction changes.
 
-For tensor outputs, the last dimension must equal the total expected
-dimension. The tensor is split along that dimension while preserving the
-declared output order:
-
-$$
-\mathrm{chunks} = \mathrm{split}\left(\mathrm{output}, (s_1,\ldots,s_n), \mathrm{dim}=-1\right)
-$$
-
-For tuple or list outputs, the number and order of returned values must
-match the declared output structure. A mapping/dictionary is accepted
-when its keys match the declared output names.
-
-Unsupported output types, unknown observation names, and size mismatches
-raise explicit errors.
+The application should ensure that precision tensors are compatible with the corresponding observation shapes and that configured bounds prevent invalid numerical values.
 
 ## Inference and Belief Updating
 
-### Variational free energy $F$
+Online inference is performed by:
 
-Variational free energy combines a complexity term related to prior
-beliefs and an accuracy term related to observations. The conceptual
-formulation used by this project is:
+```python
+Agent_DAIH.inference(observations, lr_action=...)
+```
 
-$$
-F(\tilde{\mu}) = \left[
-\frac{1}{2}
-(\dot{\tilde{\mu}} + f(\tilde{\mu}) - \tilde{\mu}_{\text{prior}})^2
-\Pi_{\text{prior}}
--\frac{1}{2}\ln|\Pi_{\text{obs}}|
--\frac{1}{2}\ln|\Pi_{\text{prior}}|
-\right] - \left[
--\frac{1}{2}
-(\tilde{y}-g(\tilde{\mu}))^2\Pi_{\text{obs}}
-\right]
-$$
+At a high level, an inference call performs the following operations:
 
-The implementation calculates free energy through `free_energy(...)`.
-Its sign conventions, normalization constants, tensor shapes, and
-argument names must remain consistent with the theoretical formulation.
+1. Selects a candidate policy independently for each state group.
+2. Enables gradient tracking on the current state beliefs and motor-observation values as required.
+3. Runs the generative model to obtain temporal and hierarchical predictions.
+4. Computes the total variational free energy.
+5. Backpropagates to obtain gradients for state beliefs and motor observations.
+6. Updates beliefs using Euler-style gradient steps.
+7. Converts motor-observation gradients into motor commands.
 
-The main symbols are:
+The method returns three values:
 
--   $\tilde{\mu}$: generalized belief or estimated state;
--   $f(\tilde{\mu})$: dynamic transition prediction of the next
-    generalized derivative;
--   $\tilde{\mu}_{\text{prior}}$: prior prediction from the dynamics;
--   $\Pi_{\text{prior}}$: precision of prior beliefs;
--   $\tilde{y}$: available observation;
--   $g(\tilde{\mu})$: predicted observation;
--   $\Pi_{\text{obs}}$: precision associated with an observation.
+```python
+total_F, best_G, motor_actions = agent.inference(current_observations)
+```
 
-### Belief updating
+`total_F` is the evaluated total variational free energy, `best_G` contains the selected expected-free-energy score information, and `motor_actions` maps motor-observation names to command tensors. The exact values and structures are defined by the implementation in `agent.py` and `policy.py`.
 
-The `beliefs_update(observations)` method traverses the layers returned
-by the graph navigator. For each state, it prepares predictions,
-beliefs, and precisions; calculates $F$; produces motor commands where
-relevant; updates the posterior mean using an Euler step; updates
-observation and prior precisions; estimates precision from the second
-derivative of $F$; and aggregates free energy by layer.
+### Variational Free Energy
 
-Observation precision is maintained per observation node. Missing
-observations (`None`) are replaced during preprocessing by numerical
-substitutes and their precision is temporarily lowered so that the
-placeholder has negligible influence. When the observation becomes
-available again, its saved precision is restored.
+The agent evaluates variational free energy from state-dynamics prediction errors and hierarchical observation-prediction errors. The calculation is performed by `Agent_DAIH.free_energy(...)` and aggregated by `_compute_total_free_energy(...)`.
 
-### Precisions, distributions, and numerical bounds
-
-The model uses PyTorch `Normal` or `MultivariateNormal` distributions,
-depending on the shape of the initial parameters. Prior precisions can be
-initialized from variances:
+The conceptual decomposition is:
 
 $$
-\Pi_{\text{prior}} = \frac{1}{\sigma^2}
+F = F_{\mathrm{complexity}} - F_{\mathrm{accuracy}}
 $$
 
-A high precision corresponds to lower uncertainty. Multivariate
-covariance matrices must have valid shapes, be symmetric, and be
-positive definite.
+The complexity term penalizes deviations from dynamic priors, while the accuracy term rewards agreement between predicted and observed child values, weighted by their precisions. This decomposition is a conceptual description of the objective; the exact tensor operations, normalization, and aggregation are implemented in the code.
 
-`Agent_DAIH` also exposes numerical limits for state values, observation
-values, rewards, and precisions. These limits protect inference and
-offline calculations against invalid or extreme numerical values.
-Observation limits can be configured globally with
-`min_observation_value` and `max_observation_value`, or overridden per
-observation group with `observation_bounds`. For a vector observation,
-the group's bounds are applied elementwise to the entire vector.
+Belief means, covariance factors, and observation precisions are updated through the functions in `belief.py`. Covariance updates are projected back to symmetric positive-definite matrices and their Cholesky factors are synchronized. This is necessary to keep the distribution usable for subsequent calculations and sampling.
+
+### Belief updates
+
+Belief updates use gradients of the evaluated free-energy objective. At a conceptual level, an Euler-style update for a belief parameter can be written as:
+
+$$
+\mu_{t+\Delta t} = \mu_t - \eta_\mu \frac{\partial F}{\partial \mu_t}
+$$
+
+where `eta_mu` represents the effective update scale used by the implementation. This expression illustrates the gradient-descent component of the update; the concrete code also accounts for the generalized state representation and covariance-related quantities.
+
+The update is performed on the current beliefs rather than by retraining the generative-model parameters during every interaction step. Parameter learning is handled by the offline learner.
 
 ## Policy Selection
 
-### Expected free energy $G$
+`Agent_DAIH.policy_selection()` evaluates a candidate pool for each state group. Candidate-pool sizing depends on the group's uncertainty and is bounded by `min_policies` and `max_policies`, with `pool_scale` controlling the scaling.
 
-Action selection uses **Expected Free Energy** ($G$) to estimate the
-consequences of a policy. The conceptual formulation provided by this
-project is:
+Each candidate starts from a sampled state belief and is rolled forward through `HierarchicalGraphRSSM`. Predicted states are fed back into the simulated state templates for subsequent steps. This allows a candidate to be evaluated as a trajectory of predicted states rather than as a single isolated prediction.
 
-$$
-G(\pi) = \frac{1}{2}\ln(2\pi e)
--\frac{1}{2}\ln(\Pi_{\text{prior}})
--\frac{1}{2}\ln(2\pi e,\Sigma^2)
--V(f(\mu))
-$$
+The candidate with the lowest cumulative expected-free-energy score is selected. The selected candidate's first-step GRU state is retained and used by the next online generative-model pass.
 
-This expression must be interpreted according to the precision,
-variance, and transition-cost conventions adopted by the model. The
-current code calculates the score using `execepted_free_energy(...)`,
-separating an ambiguity term from a transition-risk/cost term.
+### Expected Free Energy
 
-### Amortized policy generation $P$
-
-The theoretical architecture proposes that one or more `p` functions
-quickly generate a candidate policy and its expected score:
+The current implementation scores predicted trajectories using an expected-free-energy expression combining expected ambiguity, predictive uncertainty, and preference value:
 
 $$
-P_t(S_t,\Pi_{\text{prior}},\epsilon) \longrightarrow (\pi,G_{\text{prior}})
+G = \underbrace{\frac{1}{2}\sum\left(\ln(2\pi e)-\ln \Pi_{\mathrm{prior}}\right)}_{\text{expected ambiguity}}
++ \underbrace{\frac{1}{2}\sum\ln(2\pi e\,\Sigma)-V(f(\mu))}_{\text{risk and preference}}
 $$
 
-where $S_t$ represents the relevant internal state,
-$\Pi_{\text{prior}}$ the associated precisions,
-$\epsilon$ the prediction error used to adapt generation,
-$\pi$ the candidate policy, and $G_{\text{prior}}$ its expected score.
+Here, `Pi_prior` denotes prior precision terms, `Sigma` denotes predicted state uncertainty, and `V` is the value returned by the configured preference model. The summations follow the tensor structure used by the implementation.
 
-Policy length may depend on precision or uncertainty: when confidence
-decreases, the agent can favor a shorter, more cautious horizon. The
-actual horizon is determined by the policy candidate returned by the
-configured policy-generation functions.
+The expression is included to document the implemented scoring convention. It should not be assumed to be interchangeable with every alternative expected-free-energy decomposition used in the active-inference literature. In particular, the semantics of `V`, the sign convention, and the reduction dimensions must be checked when implementing a custom preference model.
 
-### Candidate evaluation and tolerance
+### Candidate evaluation
 
-The `policy_selection()` method retrieves candidates through
-`model_components.get_policy_candidates(...)`, simulates actions in
-local copies of beliefs and inputs, and calculates a reevaluated score
-$G_{\text{posterior}}$.
+The policy module creates simulation copies so that candidate rollouts can be evaluated without overwriting the live state templates. Each candidate is propagated through the generative model over successive prediction steps. Predicted state values are inserted into the simulated templates and used as the starting point for the next step of that candidate's rollout.
 
-The model's prediction error is:
+The candidate pool is bounded rather than exhaustive. The lower and upper limits are controlled by `min_policies` and `max_policies`; `pool_scale` controls how uncertainty affects the requested pool size. This is intended to keep online computation bounded while still allowing uncertainty to influence the amount of candidate exploration.
+
+## Prediction Horizon and Stopping Conditions
+
+The rollout is bounded by `max_horizon`. It can stop earlier when either of the implemented stopping conditions is met. These conditions are computational criteria evaluated from model predictions; they are not guarantees that an external task objective has been achieved.
+
+### Goal-resolution condition
+
+The implementation evaluates the change between consecutive hierarchical observation predictions, weighted by observation precision. Motor modalities are excluded. The condition is:
 
 $$
-\epsilon = \Pi_P(G_{\text{prior}}-G_{\text{posterior}})^2
+\sum_y (D y)^2 \Pi_y < 1
 $$
 
-The tolerance rule is:
+where `D y` denotes the change between consecutive predictions and `Pi_y` denotes the corresponding observation precision. When the weighted prediction change falls below the threshold, the rollout can terminate early because the predicted hierarchical observations have sufficiently stabilized according to this criterion.
 
--   if $\epsilon \leq 1$, the candidate is considered consistent with
-    the prediction;
--   otherwise, the candidate is rejected and the error is fed back into
-    the generator inputs to encourage another proposal;
--   policy precision $\Pi_P$ is adjusted to change tolerance.
+### Uncertainty condition
 
-The implementation limits policy-selection attempts with
-`max_policies_iter` and raises an error if the limit is reached before a
-candidate is accepted.
+The implementation also compares the total predicted state variance with a reference variance derived from the configured preference-bearing observation modalities (`pref_obs_names`):
+
+$$
+\sum \Sigma_{\mathrm{predicted}} >
+\sum_{y\in\mathcal{P}}\Sigma_y
+$$
+
+Here, `P` denotes the configured preference-bearing observation modalities. The rollout stops when the total predicted state variance exceeds the reference variance of those modalities. This condition is an implementation-specific uncertainty threshold and should be interpreted in the context of the model's tensor dimensions and configured modalities.
 
 ## Reflex Motor Control
 
-Motors are represented by motor observations associated with an action
-group bearing the same name. A group is recognized as a motor group when
-it is declared in both `actions` and `observations`. The `motor_command(...)`
-method checks whether a state is connected to motors, then adjusts the
-predicted output of `g` using gradient descent on $F$.
-
-The conceptual rule is:
+Motor modalities are observation modalities with `is_motor=True`. Their values are treated as differentiable inputs when free energy is evaluated. The motor command is obtained from the free-energy gradient:
 
 $$
-y_{\text{new}} = y_{\text{pred}} - \Delta t \, k \, \frac{\partial F}{\partial y_{\text{pred}}}
+a = -\eta_a \frac{\partial F}{\partial y_m}
 $$
 
-The motor update uses the step size supplied to the gradient-descent
-operation. The time step and update coefficient determine the magnitude
-of each adjustment. Their values must be evaluated for control stability
-and convergence.
+where `y_m` is the motor/proprioceptive observation and `eta_a` is `lr_action`. The returned dictionary maps motor observation names to command tensors.
 
-## Observation Groups and Vector Observations
+This mechanism produces a gradient-based command signal. The application remains responsible for translating the tensor into actuator-specific controls, selecting physical units, applying limits, and handling latency and safety constraints. The mathematical command expression does not by itself provide actuator calibration or a safety controller.
 
-DAIH supports two observation declaration formats.
+## Running Online Inference
 
-### Multiple scalar observations in one group
-
-The historical format declares a group containing several named scalar
-observations. Each name becomes an individual graph node:
-
-```python
-observations = {
-    "position_obs": ["x_position", "y_position"],
-}
-```
-
-The runtime input is a mapping from the individual observation names
-to their values:
+A minimal interaction loop must provide an observation dictionary whose keys correspond to the initialized observation modalities. A typical call is:
 
 ```python
 current_observations = {
-    "x_position": 10.0,
-    "y_position": 20.0,
+    "image": image_tensor,
+    "position": position_tensor,
+    "motor_feedback": motor_feedback_tensor,
 }
-```
 
-### One vector-valued observation in one group
-
-A group can instead declare a single vector-valued observation by
-containing one positive integer dimension:
-
-```python
-observations = {
-    "image": [600],
-}
-```
-
-This creates **one observation node** named `image`, with a vector
-dimension of 600. It does not create 600 graph nodes.
-
-The runtime input uses the group/node name and supplies the complete
-vector:
-
-```python
-current_observations = {
-    "image": image_vector,  # one-dimensional vector with 600 elements
-}
-```
-
-The same convention applies to the output of `g`: declare the vector
-observation group name in `output_g`, and return a tensor whose final
-dimension matches the declared vector dimension.
-
-A model can mix both formats:
-
-```python
-observations = {
-    "position_obs": ["x_position", "y_position"],
-    "image": [600],
-    "self_position": ["x_self", "y_self"],
-}
-```
-
-Vector observations remain a single node throughout graph construction,
-preprocessing, output mapping, inference, and offline processing. Their
-dimension is used when validating and preparing model outputs.
-
-### Observation bounds
-
-Bounds are configured per observation group. For example:
-
-```python
-agent = Agent_DAIH(
-    observation_bounds={
-        "image": {"min": 0.0, "max": 255.0},
-        "position_obs": {"min": -100.0, "max": 100.0},
-    }
+total_F, best_G, motor_actions = agent.inference(
+    current_observations,
+    lr_action=1e-2,
 )
 ```
 
-The `image` bounds apply to every element of the 600-dimensional vector.
-The same group-level rule applies to all scalar members of a legacy
-multi-observation group. Groups not explicitly configured use the global
-observation limits.
-
-## Model Configuration
-
-The model is defined using dictionaries. A schematic example:
-
-```python
-actions = {
-    "action_movement": ["forward", "back", "left", "right"]
-}
-
-observations = {
-    "position_obs": ["x_position", "y_position"],
-    "action_movement": ["x_motor", "y_motor"],
-}
-
-generative_functions = {
-    "position": {
-        "layer": 1,
-        "parents": [],
-        "f": "predict_position",
-        "input_f": ["position", "action_movement"],
-        "output_f": ["next_position"],
-        "g": "predict_position_observation",
-        "input_g": ["position"],
-        "output_g": ["position_obs"],
-    }
-}
-
-D = {
-    "position": {
-        "mu": [[0.0, 0.0]],
-        "variance": [[100.0, 100.0]],
-    }
-}
-```
-
-The names referenced by `f`, `g`, `p`, and `V` must be available to
-the function-resolution mechanism.
-
-### Field roles
-
--   `parents` defines hierarchical links between states.
--   `layer` indicates the expected temporal regime; it is graph metadata
-    used by the inference update process.
--   `input_f` / `output_f` declare the inputs and outputs of the
-    dynamics.
--   `input_g` / `output_g` declare the inputs and outputs of observation
-    prediction.
--   `input_p` / `output_p` are required when a `p` function is declared.
--   `input_V` / `output_V` are required when a `V` function is declared.
--   `D` contains initial means, variances, and, if necessary,
-    covariances.
--   `pi_obs` maps observation node names to their precisions.
--   `pi_p` optionally configures precisions associated with policy
-    generators.
-
-### Rules to follow
-
-1.  Every state declared in `generative_functions` must have a
-    corresponding entry in `D`.
-2.  The keys in `D` and `generative_functions` must match.
-3.  Each parent must refer to an existing state.
-4.  State, action, and observation names must be distinguishable.
-5.  An individual action or observation must belong to only one group.
-6.  An observation declaration must contain either one positive integer
-    dimension (one vector node) or a non-empty list of observation names
-    (scalar nodes).
-7.  When a state directly depends on an action in `input_f`, comply with
-    the `V` validation requirements.
-8.  Hierarchical ancestors involved in a dependency on an action must
-    define `p`, according to the model's validation rules.
-9.  To connect motors, declare the group in both `actions` and
-    `observations`, then reference the individual motor observation
-    names in `output_g`.
-
-## Running Inference
-
-The entry point is an instance of `Agent_DAIH`:
-
-```python
-agent = Agent_DAIH()
-
-agent.model(
-    generative_functions=generative_functions,
-    functions_map=functions_map,
-    observations=observations,
-    actions=actions,
-    pi_p=pi_p,
-)
-
-for result in agent.inference(current_observations):
-    print(result)
-```
-
-`functions_map` and `current_observations` must be defined for the use
-case. `inference()` yields motor-command messages when motor outputs are
-updated, followed by the selected policy result. The agent also records
-the observations and transitions needed by the offline subsystem.
+The tensors must have the shapes and device expected by the initialized modalities and model. Missing modalities can be represented by `None`; individual missing vector elements can be represented by `NaN` where supported by preprocessing. The application should inspect and validate returned motor commands before passing them to a physical system.
 
 # Part II — Offline Learning
 
-Offline learning is a DAIH package feature. It is not an application
-trainer and does not contain application-specific workflows. It operates
-on an initialized `Agent_DAIH` and on memories recorded by online
-inference, with optional additional observation batches supplied by the
-caller.
+Offline learning is exposed through `Agent_DAIH.offline(...)` and implemented by `OfflineLearner` in `offline_learning.py`. It is separate from the interaction-time belief updates and uses sequences of observations collected by the application.
 
-The offline process does not replace online inference. It optimizes the
-generative model and policy components between interaction periods. Its
-three macro-phases are hierarchical prediction learning, temporal
-prediction learning, and architectural restructuring.
+## Purpose and Sequence Memories
 
-## Purpose and Data Memories
+The offline process has two complementary objectives: fit the generative dynamics to experienced sequences, then adapt model capacity to avoid unnecessary complexity or a structural capacity ceiling.
 
-During online inference, DAIH maintains two separate bounded memories.
+Each sequence is a time-ordered list of observation dictionaries. Training and validation sequences are supplied separately. Keeping temporal order within each sequence is important because the learner replays the observations through the temporal and hierarchical model.
 
-### Observation memory
+The offline interface accepts the sequences directly; the application is responsible for collecting, organizing, and supplying the data. The implementation does not imply a particular external storage backend or a persistent sharded-memory service.
 
-The observation memory stores records containing:
+## Sequence Replay and Free-Energy Minimization
 
--   the observation frame;
--   the architecture present when the frame was recorded;
--   a surprise score derived from the online free-energy values.
+The learner replays training sequences through the generative model and minimizes accumulated variational free energy using gradient descent. Mini-batches contain multiple sequences, while temporal order within each sequence is preserved.
 
-It is used by **Phase I — Hierarchical Predictions**. Records are ranked
-by surprise, and the current Top-K selection determines which contexts
-are used for the hierarchical objective.
-
-### Transition memory
-
-The transition memory stores awake transitions containing:
-
--   the initial agent state and beliefs;
--   the selected action or policy;
--   the next agent state and beliefs;
--   architecture metadata for the initial and next snapshots;
--   a surprise score when available.
-
-It is used by **Phase II — Temporal Predictions** and policy optimization.
-Temporal learning uses compatible contiguous transition chains. The
-policy sequence itself determines the rollout horizon; the legacy
-`temporal_horizon` setting does not determine the active horizon.
-
-The two memories are stored separately and have independent capacities
-and paths. Online free-energy reference statistics are also accumulated
-in the observation-memory file, independently of the bounded observation
-records.
-
-## The Three Offline Phases
-
-The offline controller runs the following cycle.
-
-### Phase I — Hierarchical Predictions
-
-Phase I optimizes the shared `WorldGenerativeModel` using observation memory.
-
-1.  Rebuild temporary belief contexts from stored observation frames.
-2.  Rank the contexts by surprise/free energy.
-3.  Select the current Top-K contexts.
-4.  Optimize the shared generative model against the hierarchical
-    free-energy objective.
-5.  Evaluate the hierarchical objective and record its history.
-
-By default, the Top-K value can increase as the offline process compares
-the current offline free energy with the mean free energy accumulated during
-online inference. This allows the training set to expand progressively
-when the offline result remains above the online reference by more than
-the configured global precision.
-
-An optional `top_k_override` pins Top-K to a manually chosen value. When it
-is set to a positive integer, that exact K takes precedence over the initial
-and checkpoint-restored values, and automatic Top-K progression is disabled
-for that run. When it is `None` (the default), DAIH keeps its existing
-behavior: restore the checkpoint's current K and continue adaptive progression.
-
-### Phase II — Temporal Predictions
-
-Phase II learns from transition memory, not from the observation-frame
-batch used by Phase I.
-
-1.  Find compatible transition sequences in the stored awake experience.
-2.  Generate policy candidates from compatible initial snapshots.
-3.  Use each candidate policy sequence to define the temporal rollout
-    horizon.
-4.  Dream the trajectory through the generative model and calculate
-    temporal prediction losses.
-5.  Optimize the shared parameters of the temporal generative world model.
-6.  Optimize policy generators using expected-free-energy and
-    prior/posterior alignment objectives on compatible transition starts.
-
-The temporal objective uses contiguous transitions. If a required state
-or time step is incompatible or missing, the rollout is rejected rather
-than silently shortened. The policy loss is evaluated using the
-compatible stored transition initial state.
-
-### Joint convergence and transition to Phase III
-
-Phases I and II are evaluated together. Both objectives are minimized.
-The controller waits until sufficient history has accumulated, then
-compares the change across the configured patience window against their
-respective precision thresholds.
-
--   **Converged:** both objectives have stabilized within their
-    precision thresholds.
--   **Diverged:** one objective improves beyond its threshold while the
-    other worsens beyond its threshold.
--   **Active:** neither condition is met, or there is not yet enough
-    history.
-
-When the joint status is converged or diverged, the controller moves to
-Phase III if structural learning is enabled. The phase status is based
-on the offline objectives and configured precision values, not on an
-application-specific trainer or an external model-accuracy estimate.
-
-### Phase III — Architectural Restructuring
-
-Phase III is a persistent two-part process. Its controller state is stored
-with the offline trainer so that an interrupted run resumes at the same
-structural level.
-
-**A. Simultaneous cleanup**
-
-DAIH first builds the complete set of currently eligible deletion mutations:
-obsolete weights, neurons, intermediate layers, coordinates, under-states,
-states, and hierarchy layers. The mutations are evaluated from the same
-pre-mutation architecture and submitted to `OfflineArchitecture.apply` in
-one transaction. The resulting architecture is checked against validation
-free energy. If the collective mutation is rejected, the original agent
-snapshot is restored. If it is accepted, Phases I and II are restarted
-before expansion begins.
-
-**B. Capacity relaunch**
-
-Expansion is performed in ordered families. Each candidate starts from an
-identical snapshot, receives a short offline adaptation on observation
-memory (and policy adaptation only through transition memory), and is
-evaluated on the validation observations. The candidate with the greatest
-positive validation-F gain is committed. Candidate gradients are measured
-on newly introduced parameter regions and filtered using a moving gradient
-reference (`structural_gradient_beta`, `structural_gradient_min`).
-
-The order is deliberate:
-
-1. World Generative Model capacity: add a neuron, add a one-neuron
-   intermediate layer, add both together, or expand policy hidden capacity.
-2. Generalized coordinates.
-3. Under-states.
-4. States.
-5. Hierarchy layers.
-
-The generative family, including policy capacity, must be exhausted before
-the state representation is expanded. Within a family, a committed
-candidate becomes the new baseline; Phases I and II run again before the
-next structural search. If no candidate produces a validation-F gain above
-`global_precision` and a sufficient new-parameter gradient, DAIH advances
-to the next family. When every family is exhausted, Phase III is complete.
-
-New coordinates and states are initialized through the normal model
-rebuild path. Historical observation/transition records are not fabricated
-for them: incompatible historical components remain unavailable, while
-the new elements participate in current inference and can adapt through
-the free-energy objective.
-
-### Adaptive Learning Rates
-
-The offline optimizer uses separate parameter groups for leaf layers of
-the shared World Generative Models and for policy-generator layers. Each
-group has a persistent learning rate in the offline controller state.
-Existing groups retain their rates when the optimizer is rebuilt; newly
-created groups receive the configured default rate and can subsequently
-adapt independently. Policy groups use `policy_learning_rate` when set,
-otherwise the base rate scaled by `agent.lr_policies`.
-
-## Compatibility After Restructuring
-
-A structural change does not automatically invalidate all stored
-experience.
-
-Each observation record and transition snapshot carries architecture
-metadata describing the states and distribution shapes present when
-the record was created. During offline replay, DAIH checks compatibility
-against the current architecture.
-
--   Existing states and components are reused when their stored data
-    remains compatible.
--   Incompatible or removed components are skipped for that replay.
--   Newly created or modified components without compatible historical
-    data wait for subsequent online inference to generate transitions
-    under the new architecture.
--   Those new transitions can then participate in later offline cycles.
-
-This preserves usable historical experience instead of discarding an
-entire memory after every restructuring.
-
-## Offline Configuration and Execution
-
-`OfflineConfig` controls optimization, memory, convergence, structural
-constraints, and checkpoint behavior.
-
-A minimal example:
+A typical call is:
 
 ```python
-from daih import Agent_DAIH, OfflineConfig
-
-agent = Agent_DAIH()
-
-agent.model(
-    generative_functions=generative_functions,
-    functions_map=functions_map,
-    observations=observations,
-    actions=actions,
-    pi_p=pi_p,
-)
-
-config = OfflineConfig(
-    inference_memory_path="offline_artifacts/observation_memory.pt",
-    transition_memory_path="offline_artifacts/transition_memory.pt",
-    inference_memory_capacity=256,
-    transition_memory_capacity=256,
-    initial_top_k=1,
-    top_k_step=1,
-    # Optional: pin K to 20. Use None (default) for adaptive behavior.
-    top_k_override=20,
-    macro_patience=5,
-    macro_relative_tolerance=1e-3,
-    global_precision=1e-3,
-    enable_structural_phase=True,
-)
-
-result = agent.training_offline(
-    observations=recent_observation_batch,
-    config=config,
+agent.offline(
+    train_sequences=train_sequences,
+    val_sequences=validation_sequences,
+    lr=1e-3,
+    batch_size=32,
+    diag_steps=20,
+    f_min_target=10.0,
 )
 ```
 
-The `observations` argument supplies additional observation frames to
-merge into observation memory for the offline call. It is not the source
-of Phase II temporal training. Phase II reads transition memory.
-`test_observations` can be supplied separately to evaluate the current
-model on a caller-selected batch.
+Where supported by the installed PyTorch operations, the learner uses `torch.func.vmap` for batched execution. It falls back to sequential execution when graph operations do not support vectorization. Validation free energy (`F_val`) is evaluated without parameter updates and is used to assess whether a candidate optimization or pruning step should be retained.
 
-The short alias `agent.offline(...)` calls the same method.
+Training and validation data should be kept separate. Reusing the same sequences for both roles weakens the ability of validation free energy to detect overfitting or harmful structural changes.
 
-### Motor training
+## Taylor-Score Pruning
 
-Motor-function training is disabled by default because the motor
-function is user-owned. To enable it, set `train_motor=True` and provide
-both `motor_fn` and `motor_train_fn`. The callback `motor_train_fn`
-receives the collected motor trace and observation frames. DAIH does not
-assume or impose an application-specific motor-training implementation.
+The learner estimates parameter influence using a Taylor-style score:
 
-## Checkpoints and Reports
+$$
+I(\omega) = \left|\omega \frac{\partial F}{\partial \omega}\right|
+$$
 
-The offline trainer can write:
+where `omega` is a model parameter and `F` is the free-energy objective used by the learner. Parameters with lower influence scores are treated as less important candidates for pruning.
 
--   a checkpoint before an offline update;
--   periodic post-update checkpoints;
--   full-agent checkpoints at the end of each offline phase;
--   a best-agent checkpoint based on the evaluated free energy;
--   an `offline_plan.json` report describing the completed step,
-    objective values, phase status, memory usage, Top-K progression,
-    structural operation, and checkpoint paths.
+Pruning proceeds progressively in quantile-based steps. Each trial starts from the last accepted model. A trial is rolled back when validation free energy exceeds the configured tolerance relative to its initial value. This acceptance check is intended to limit damage from removing parameters that appear locally unimportant but are needed by the validation sequences.
 
-The checkpoint system in `offline_training/persistence.py` also provides
-`save_agent(...)` and `load_agent(...)` for deployable agent snapshots.
-The function map and any user-defined local callables must be restored
-through the factories required by `load_agent(...)`.
+The principal pruning controls include `prune_tolerance` and `prune_step_ratio`. The resulting architecture should still be evaluated on task-specific data: a Taylor score is a local sensitivity estimate, not a proof that a parameter is globally redundant.
 
-Offline learning temporarily constructs beliefs for replay and restores
-the persistent online posterior beliefs afterward. The returned report
-marks this behavior with `q_updated_offline: False`: offline parameter
-optimization does not replace the agent's current online posterior state.
+## Structural Expansion
+
+When training stagnates above the configured `f_min_target`, the learner can expand the model and retrain it. The current implementation supports horizontal and vertical expansion. The number of expansion operations is bounded by `max_expansions`.
+
+### Horizontal expansion
+
+Horizontal expansion increases capacity within eligible existing model blocks. The current implementation:
+
+- doubles hidden dimensions in eligible sequential neural-network blocks;
+- duplicates parameters with a small perturbation;
+- adjusts intermediate normalization layers and downstream input dimensions;
+- divides duplicated downstream weights by two to preserve the scale of the combined signal;
+- expands state distributions, except for the first state layer, with additional near-neutral state dimensions.
+
+This operation increases representational width while retaining the broad layer organization. The exact set of modules that can be expanded depends on their structure and on the expansion logic in `offline_learning.py`.
+
+### Vertical expansion
+
+Vertical expansion increases the depth of the model's hierarchy. The current implementation:
+
+- adds identity transformations to eligible sequential model blocks;
+- adds a new state layer above the existing hierarchy, initialized with a small variance.
+
+The new layer is intended to add representational capacity while initially perturbing the existing computation as little as possible. Its usefulness must be assessed through subsequent training and validation.
+
+### Retraining after expansion
+
+After an expansion, the expanded model is retrained. It can then be pruned using the same Taylor-score procedure. Expansion and pruning are therefore complementary: expansion adds capacity when the current model appears insufficient, while pruning removes parameters that have low estimated influence subject to validation checks.
+
+Structural adaptation is experimental. It should be validated against the application's state semantics, observation configuration, custom modules, and model interfaces.
+
+## Graph Reconstruction After Expansion
+
+After a structural change, `graph_builder.rebuild_graph_structure(...)` synchronizes graph indices, adapters, edges, and recurrent/GNN topology. Rebuilding is necessary because adding state dimensions or a state layer changes the graph consumed by the generative model.
+
+A successful tensor-level expansion is not sufficient on its own: graph topology and neural adapters must also describe the expanded architecture. Any application code that assumes a fixed number of states, layers, or dimensions should be reviewed after expansion.
+
+## Offline Configuration and Execution
+
+The public entry point accepts training and validation sequences and optimization controls. The main example is:
+
+```python
+agent.offline(
+    train_sequences=train_sequences,
+    val_sequences=validation_sequences,
+    lr=1e-3,
+    batch_size=32,
+    diag_steps=20,
+    f_min_target=10.0,
+)
+```
+
+The offline learner also exposes controls for stagnation detection, overfitting detection, pruning, expansion noise, vertical-layer initialization, and the maximum number of expansions. Their defaults are defined in `OfflineLearner.__init__` and `Agent_DAIH.offline(...)`; consult those definitions when changing the training process.
+
+The application should monitor training free energy, validation free energy, accepted and rejected pruning trials, expansion events, and numerical failures. A reduction in training free energy alone does not establish improved generalization.
 
 # Main Parameters
 
-The default values visible in `Agent_DAIH.__init__` include:
+The `Agent_DAIH` constructor exposes the following principal parameters:
 
-| Parameter | Default value | Description |
+| Parameter | Default | Description |
 |---|---:|---|
-| `max_grad_norm` | `5.0` | Maximum gradient norm used by inference updates. |
-| `min_state_value` / `max_state_value` | `-1e3` / `1e3` | Numerical bounds for state values. |
-| `min_observation_value` / `max_observation_value` | `-1e3` / `1e3` | Default numerical bounds for observations. |
-| `min_reward_value` / `max_reward_value` | `-1e2` / `1e2` | Numerical bounds for reward/cost values. |
-| `min_precision` / `max_precision` | `1e-4` / `1e4` | General precision bounds. |
-| `min_obs_precision` / `max_obs_precision` | `1e-4` / `1e4` | Observation precision bounds. |
-| `min_policy_precision` / `max_policy_precision` | `1e-4` / `1e4` | Policy precision bounds. |
-| `max_policy_error` | `10` | Maximum policy prediction error used by numerical safeguards. |
-| `numerical_eps` | `1e-6` | Numerical epsilon. |
+| `latent_dim` | `64` | Latent feature dimension used by the generative model. |
+| `mlp_hidden_dim` | `128` | Hidden width of MLP components. |
+| `in_mlp_layers` | `2` | Number of input-adapter MLP layers. |
+| `out_mlp_layers` | `2` | Number of output-adapter MLP layers. |
+| `enc_gnn_layers` | `1` | Number of graph-encoder layers. |
+| `pred_gnn_layers` | `1` | Number of graph-prediction layers. |
+| `gru_layers` | `1` | Number of GRU layers. |
+| `predict_motor` | `True` | Enables motor prediction in the generative model. |
+| `pref_obs_names` | `None` | Names of preference-bearing observation modalities used by the uncertainty stopping rule. |
+| `max_horizon` | `10` | Maximum policy rollout horizon. |
+| `min_policies` | `1` | Minimum candidate policies per state group. |
+| `max_policies` | `8` | Maximum candidate policies per state group. |
+| `pool_scale` | `1.0` | Scales the uncertainty-dependent candidate-pool size. |
 
-The principal `OfflineConfig` defaults include:
+The offline learner additionally exposes the following controls. Exact defaults are defined in the implementation and may be supplied through the offline entry point:
 
-| Parameter | Default value | Description |
-|---|---:|---|
-| `learning_rate` | `1e-3` | Base offline optimizer learning rate. |
-| `weight_decay` | `1e-5` | AdamW weight decay. |
-| `gradient_clip` | `5.0` | Offline parameter gradient clipping. |
-| `macro_patience` | `5` | Number of objective-history samples required for joint status evaluation. |
-| `global_precision` | `1e-3` | Precision threshold for the hierarchical objective and structural decisions. |
-| `temporal_precision` | `None` | Optional temporal objective precision; defaults to `global_precision`. |
-| `initial_top_k` | `1` | Initial number of surprising records selected. |
-| `top_k_step` | `1` | Top-K increment when the online/offline free-energy criterion is met. |
-| `top_k_override` | `None` | Optional manual K. A positive integer fixes K and disables automatic progression; `None` preserves adaptive/checkpoint behavior. |
-| `inference_memory_capacity` | `256` | Maximum retained observation records. |
-| `transition_memory_capacity` | `256` | Maximum retained transition records. |
-| `enable_structural_phase` | `True` | Enables Phase III. |
-| `structural_gradient_beta` | `0.9` | EMA coefficient for the Phase-III candidate-gradient reference. |
-| `structural_gradient_min` | `1e-10` | Minimum new-parameter gradient magnitude for a candidate to qualify. |
-| `weights_only` | `False` | Disables architecture/phase mutations when enabled. |
+| Parameter | Role |
+|---|---|
+| `lr` | Learning rate for offline optimization. |
+| `batch_size` | Number of sequences grouped into an optimization batch. |
+| `diag_steps` | Diagnostic/training interval used by the offline process. |
+| `f_min_target` | Target free-energy level used when assessing whether further capacity may be needed. |
+| `stagnation_tol` | Tolerance used to detect a training plateau. |
+| `overfit_ratio_threshold` | Threshold used by the overfitting diagnostic. |
+| `prune_tolerance` | Permitted validation deterioration for pruning trials. |
+| `prune_step_ratio` | Controls the size of progressive pruning steps. |
+| `horizontal_noise_std` | Perturbation scale used when duplicating parameters during horizontal expansion. |
+| `vertical_variance` | Initialization variance for a newly added vertical state layer. |
+| `max_expansions` | Maximum number of structural expansion operations. |
 
-See the `OfflineConfig` dataclass in
-`daih/offline_training/offline.py` for the complete list of options,
-including per-state and graph constraints, memory paths, checkpoint
-settings, and policy-loss weights.
+# Main Implementation Modules
+
+The following files form the current implementation:
+
+| File | Main contents |
+|---|---|
+| `agent.py` | `Agent_DAIH`, online inference orchestration, free-energy evaluation, policy selection, and motor-command extraction. |
+| `belief.py` | Belief-gradient handling, Euler updates, covariance constraints, and precision updates. |
+| `generative_model.py` | `HierarchicalGraphRSSM`, MLP adapters, GraphSAGE operations, GRU memory, and temporal/hierarchical predictions. |
+| `graph_builder.py` | Graph topology construction and reconstruction after structural changes. |
+| `model.py` | Observation and hierarchical state initialization. |
+| `observation.py` | Observation modality metadata. |
+| `offline_learning.py` | Sequence replay, optimization, validation, Taylor pruning, and horizontal/vertical expansion. |
+| `policy.py` | Candidate-pool sizing, rollout simulation, expected-free-energy scoring, and stopping conditions. |
+| `preference_model.py` | Preference-model interface and example target preference. |
+| `preprocessing.py` | Observation preprocessing, missing-value handling, and precision-related preparation. |
+| `state.py` | `GeneralizedMatrixNormal` state distribution. |
+| `test.py` | End-to-end usage example. |
+
+# Installation and Execution
+
+The project requires Python, PyTorch, and PyTorch Geometric. Install compatible builds for your platform:
+
+```bash
+pip install torch torch-geometric
+```
+
+No dependency lockfile or explicit minimum supported versions are included in the repository. Select PyTorch and PyTorch Geometric versions compatible with your hardware and with one another.
+
+The current source files use local module imports (for example, `from generative_model import ...`). Run the example from the `daih` directory:
+
+```bash
+cd daih
+python test.py
+```
+
+The example constructs observation modalities and state layers, creates a preference model, runs online inference, and demonstrates offline learning with sample sequences. It is an executable usage example, not a benchmark or a validation of performance on a particular environment.
 
 # Limitations and Items to Verify
 
-DAIH is an experimental framework. Before interpreting results as
-validation of the model, check the following:
+DAIH is an experimental implementation, not a validated general-purpose agent. Before drawing conclusions from experiments, evaluate at least the following points:
 
--   **Convention for $F$ and $G$:** verify signs, normalization
-    constants, dimensions, and gradients for each term.
--   **Generative-function contracts:** ensure that user-provided
-    `f`, `g`, `p`, and `V` functions return tensors with dimensions
-    consistent with their declarations.
--   **Vector observations:** verify vector lengths, output ordering, and
-    group-level bounds for every configured observation.
--   **Policy selection:** evaluate convergence, retry behavior, and the
-    quality of accepted candidates in representative environments.
--   **Offline convergence:** joint convergence/divergence is based on
-    finite objective histories and configured precision thresholds; it
-    is not proof that the learned model is globally optimal.
--   **Transition replay:** temporal learning requires compatible,
-    contiguous transition chains and policy candidates with usable
-    horizons.
--   **Structural changes:** automatic pruning, additions, and graph
-    mutations must be validated against the application's function
-    contracts and state constraints.
--   **Numerical stability:** check for finite values, strictly positive
-    precisions, valid covariance matrices, and bounded gradients.
--   **Memory lifecycle:** ensure that observation and transition memory
-    paths are persistent and writable, and that their capacities match
-    the available storage and intended replay diversity.
+- **Preference semantics:** ensure that the preference model returns values with the intended shape and optimization direction, and verify how the value term enters expected-free-energy scoring.
+- **Hierarchical consistency:** verify that state dimensions, generalized-coordinate dimensions, child relationships, graph indices, and model adapters remain aligned.
+- **Policy selection:** assess candidate-pool size, rollout horizon, stopping conditions, stochastic sampling, and repeatability.
+- **Motor control:** validate command scaling, stability, latency, units, and actuator-specific constraints in a safe environment.
+- **Offline replay:** verify sequence ordering, hidden-state handling, training/validation separation, and convergence behavior.
+- **Structural adaptation:** check that horizontal and vertical expansion, graph reconstruction, and pruning preserve intended state semantics and do not break application-specific assumptions.
+- **Numerical stability:** monitor finite values, positive-definite covariance matrices, precision bounds, and gradient magnitudes.
+- **Generalization:** evaluate the resulting agent on held-out sequences and task conditions rather than relying only on training free energy.
 
-## Additional Documentation
+The offline learner's stopping and structural decisions are based on finite training/validation histories and configured thresholds. They do not prove global optimality, guarantee that a larger architecture will improve task performance, or establish that a pruned parameter is universally unnecessary.
 
-The repository's secondary guides complement this main README:
+# Theoretical Background and References
 
--   **[Generative Model Configuration and Initialization](./docs/config.md):**
-    `D` parameters, distributions, covariances, prior precisions,
-    observation groups, and numerical initialization.
--   **[Generative Model Definition Guide](./docs/generative_model.md):**
-    states, `parents`, `layer`, `f`, `g`, `p`, and `V` functions,
-    actions, observations, and graph-construction rules.
+The design of DAIH draws on research in active inference, the free-energy principle, dynamic planning, and sophisticated inference. The following references are retained as theoretical context rather than claims that every cited method is reproduced exactly in the current code.
 
-These documents detail the configuration contracts. This README explains
-how the online inference and offline learning subsystems fit together
-inside DAIH.
+1. Parr, T., Pezzulo, G., & Friston, K. J. **Active Inference: The Free Energy Principle in Mind, Brain, and Behavior.** MIT Press.  
+   https://direct.mit.edu/books/oa-monograph/5299/Active-InferenceThe-Free-Energy-Principle-in-Mind
 
-## License and Citation
+2. **Dynamic Planning in Active Inference.** arXiv:2402.11658.  
+   https://arxiv.org/abs/2402.11658
 
-### License
+3. **Sophisticated Inference.** arXiv:2006.04120.  
+   https://arxiv.org/abs/2006.04120
 
-This project is distributed under the MIT License. See the
-[`LICENSE`](LICENSE) file for the terms of use, modification, and
-redistribution.
+These works provide context for the project's use of variational free energy, expected free energy, and planning through predicted state trajectories. The graph-recurrent implementation, its candidate-pool strategy, and its offline structural adaptation are engineering choices specific to this codebase.
 
-### Theoretical inspirations
+# License and Citation
 
-The development of this project draws in particular on the following
-works on active inference, dynamic planning, and sophisticated inference:
+DAIH-DynAmI is distributed under the MIT License. See the `LICENSE` file at the root of the repository for the full license text.
 
--   Parr, T., Pezzulo, G. & Friston, K. J. — **Active Inference: The
-    Free Energy Principle in Mind, Brain, and Behavior.**
-    [MIT Press](https://direct.mit.edu/books/oa-monograph/5299/Active-InferenceThe-Free-Energy-Principle-in-Mind)
--   **Dynamic Planning in Active Inference.**
-    [arXiv:2402.11658](https://arxiv.org/abs/2402.11658)
--   **Sophisticated Inference.**
-    [arXiv:2006.04120](https://arxiv.org/abs/2006.04120)
+When describing or citing the project, identify it as an experimental implementation of a hierarchical graph-recurrent active-inference architecture with sampled policy evaluation and offline structural learning. Do not describe the cited theoretical works as direct implementations unless that correspondence has been established experimentally and mathematically.
 
-------------------------------------------------------------------------
+---
 
-**DAIH-DynAmI**: an experimental hybrid active inference framework
-combining online inference, amortized policy generation, reflex motor
-control, and offline architectural learning.
-
-## Persistent online memory (sharded storage)
-
-DAIH stores online observations and state transitions in separate shard folders
-next to the configured legacy memory paths:
-
-- `offline_artifacts/observation_memory/observations_XXXXXX.pt`
-- `offline_artifacts/transition_memory/transitions_XXXXXX.pt`
-
-The default limits are 2 MiB per shard, at most 64 shards per memory, and 256
-records per memory. When a limit is reached, the oldest stored records/shards are
-evicted so storage remains bounded. A single record larger than the configured
-shard limit is not truncated: DAIH emits a `RuntimeWarning` and skips that memory
-write, while allowing online inference to continue. Legacy monolithic `.pt`
-memories are migrated to shards on the next memory append; online free-energy
-statistics remain in the legacy path as small metadata.
-
-These limits can be changed through `OfflineConfig`:
-
-- `inference_memory_max_file_size_mb` (default `2.0`)
-- `transition_memory_max_file_size_mb` (default `2.0`)
-- `inference_memory_max_files` (default `64`)
-- `transition_memory_max_files` (default `64`)
-- `inference_memory_capacity` and `transition_memory_capacity` (default `256` each)
-
-Offline loading reads each shard independently and retains only the configured
-bounded replay set. The existing `model_batch_size` setting continues to control
-chunk sizes used during model processing.
+**DAIH-DynAmI**  
+An experimental framework combining hierarchical and temporal generative modeling, bounded policy evaluation, gradient-based motor control, and offline structural learning.

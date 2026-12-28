@@ -1,6 +1,2 @@
 .venv/
 __pycache__/
-generative_functions_for_test.py
-test_1.py
-cat_and_mouse_game/
-offline_artifacts/

@@ -1,775 +1,393 @@
 import torch
-from . import utils, model, preprocessing, inference, model_components
-from .memory_storage import append_memory_item
 import math
-import copy
-from pathlib import Path
-import os
-import tempfile
-import warnings
+import torch.nn as nn
+from generative_model import HierarchicalGraphRSSM
+import preprocessing, belief as belief, policy 
 
-
-# Deep Active Inference Hybride Framework with Dynamic Planning Horizon
-# and Amortized Active Inference (DAIH-DynAmI)
-class Agent_DAIH:
+class Agent_DAIH(nn.Module):
     def __init__(
-        self,
-        *,
-        max_grad_norm=5.0,
-        min_state_value=-1e+3,
-        max_state_value=1e+3,
-        min_observation_value=-1e+3,
-        max_observation_value=1e+3,
-        observation_bounds=None,
-        min_reward_value=-1e+2,
-        max_reward_value=1e+2,
-        min_precision=1e-4,
-        max_precision=1e+4,
-        min_obs_precision=1e-4,
-        max_obs_precision=1e+4,
-        min_policy_precision=1e-4,
-        max_policy_precision=1e+4,
-        max_policy_error=10,
-        numerical_eps=1e-6,
-    ):
-        self.D = None
+            self,
+            states_template: dict,
+            observations_template: dict,
+            preference_model,
+            latent_dim: int = 64,
+            mlp_hidden_dim: int = 128,
+            in_mlp_layers: int = 2,
+            out_mlp_layers: int = 2,
+            enc_gnn_layers: int = 1,
+            pred_gnn_layers: int = 1,
+            gru_layers: int = 1,
+            predict_motor: bool = True,
+            pref_obs_names: list = None,
+            max_horizon: int = 10,
+            min_policies: int = 1,
+            max_policies: int = 8,
+            pool_scale: float = 1.0
+        ):
+        super().__init__()
+        self.states_template = states_template
+        self.observations_template = observations_template
 
-        # Numerical limits: configurable when the agent is instantiated.
-        self.max_grad_norm = max_grad_norm
-        self.min_state_value = min_state_value
-        self.max_state_value = max_state_value
-        self.min_observation_value = min_observation_value
-        self.max_observation_value = max_observation_value
-        self._observation_bounds_config = (
-            {} if observation_bounds is None else copy.deepcopy(observation_bounds)
-        )
-        self.observation_bounds = {}
-        self.min_reward_value = min_reward_value
-        self.max_reward_value = max_reward_value
-        self.min_precision = min_precision
-        self.max_precision = max_precision
-        self.min_obs_precision = min_obs_precision
-        self.max_obs_precision = max_obs_precision
-        self.min_policy_precision = min_policy_precision
-        self.max_policy_precision = max_policy_precision
-        self.max_policy_error = max_policy_error
-        self.numerical_eps = numerical_eps
+        self.preference_model = preference_model
+        self.pref_obs_names = pref_obs_names or []
+        self.max_horizon = max_horizon
+        self.min_policies = min_policies
+        self.max_policies = max_policies
+        self.pool_scale = pool_scale
 
-        model.validate_agent_parameters(
-            max_grad_norm=self.max_grad_norm,
-            min_state_value=self.min_state_value,
-            max_state_value=self.max_state_value,
-            min_observation_value=self.min_observation_value,
-            max_observation_value=self.max_observation_value,
-            min_reward_value=self.min_reward_value,
-            max_reward_value=self.max_reward_value,
-            min_precision=self.min_precision,
-            max_precision=self.max_precision,
-            min_obs_precision=self.min_obs_precision,
-            max_obs_precision=self.max_obs_precision,
-            min_policy_precision=self.min_policy_precision,
-            max_policy_precision=self.max_policy_precision,
-            max_policy_error=self.max_policy_error,
-            numerical_eps=self.numerical_eps,
+        self.h_gru_list = None          # Persistent GRU temporal memory
+        self.selected_next_h = None     # GRU memory from the best policy
+
+        self.gf = HierarchicalGraphRSSM(
+            states_template=states_template,
+            observations_template=observations_template,
+            latent_dim=latent_dim,
+            mlp_hidden_dim=mlp_hidden_dim,
+            in_mlp_layers=in_mlp_layers,
+            out_mlp_layers=out_mlp_layers,
+            enc_gnn_layers=enc_gnn_layers,
+            pred_gnn_layers=pred_gnn_layers,
+            gru_layers=gru_layers,
+            predict_motor=predict_motor
         )
 
-        self.pi_obs = {}
-        self.covariances = None
-        self.state_priors = None
-        self.pi_states = None
-        self.pi_priors = None
-
-        self.Q_ = None
-
-        self.graph = None
-        self.navigator = None
-        self.functions_map = None
-        self.inputs_map = None
-
-        self.pi_threshold = {}
-        self.actions_id = {}
-        self.pi_obs_substitued = {}
-
-        self.max_policies_iter = 100
-
-        self.lr_motors = 1
-        self.lr_policies = 1
-        self.lr_obs = 1
-
-        self.inference_memory_path = "offline_artifacts/observation_memory.pt"
-        self.transition_memory_path = "offline_artifacts/transition_memory.pt"
-        self.inference_memory_capacity = 256
-        self.transition_memory_capacity = 256
-        self.inference_memory_old_fraction = 0.25
-        self.inference_memory_max_file_size_mb = 2.0
-        self.transition_memory_max_file_size_mb = 2.0
-        self.inference_memory_max_files = 64
-        self.transition_memory_max_files = 64
-        self._last_memory_storage_warning = None
-        self.initial_top_k = 1
-        self._pending_transition = None
-        self._last_inference_free_energy = {}
-
-    def model(self, generative_functions=None, functions_map=None,
-              observations=None, actions=None, pi_p=None):
-        if generative_functions is not None:
-            self.generative_functions = generative_functions
-        elif not hasattr(self, "generative_functions"):
-            self.generative_functions = {}
-
-        if observations is not None:
-            self.observations = observations
-        elif not hasattr(self, "observations"):
-            self.observations = {}
-
-        if actions is not None:
-            self.actions = actions
-        elif not hasattr(self, "actions"):
-            self.actions = {}
-
-        generative_functions = self.generative_functions
-        observations = self.observations
-        actions = self.actions
-
-        self.observation_bounds = model.init_observation_bounds(
-            observations,
-            self._observation_bounds_config,
-            self.min_observation_value,
-            self.max_observation_value,
-        )
-
-        states = model.validate_model(self.D, generative_functions, actions)
-        _, idx_to_actions = model.actions_index(actions)
-        self.actions_id = idx_to_actions
-        self.states_list = utils.dict_keys_to_list(self.D)
-
-        (
-            self.mu,
-            self.variance,
-            self.covariances,
-            self.state_priors,
-            self.Q_,
-            self.pi_states,
-        ) = model.init_distributions(self.D, states, self.pi_states)
-
-        self.graph, navigator, self.functions_map = model.init_graph(
-            self.graph, generative_functions, functions_map, observations, actions
-        )
-        if navigator is not None:
-            self.navigator = navigator
-
-        # A vector observation remains one graph node, while pi_obs stores
-        # one independently updated precision per vector component.
-        for observation_name, node in self.navigator.graph.items():
-            if node.get("type") != "observation" or not node.get("is_vector", False):
-                continue
-            dimension = self.navigator.get_observation_size(observation_name)
-            existing = self.pi_obs.get(observation_name)
-            if existing is None:
-                self.pi_obs[observation_name] = torch.ones(
-                    dimension, dtype=torch.float32
+    def free_energy(self, state_prior, state_posterior, D_poresterior, pi_prior, obs, pi_obs, obs_pred):
+            def complexity(state_posterior, state_prior, pi_obs, pi_prior):
+                return (
+                    torch.sum(
+                        0.5 * pi_prior
+                        * ((state_posterior + D_poresterior - state_prior) ** 2)
+                    )
+                    - torch.sum(0.5 * pi_obs)
+                    - torch.sum(0.5 * torch.log(pi_prior))
                 )
-            else:
-                precision = torch.as_tensor(existing, dtype=torch.float32).reshape(-1)
-                if precision.numel() == 1:
-                    precision = precision.expand(dimension).clone()
-                elif precision.numel() != dimension:
-                    raise ValueError(
-                        f"Observation precision for '{observation_name}' has "
-                        f"{precision.numel()} values; expected {dimension}."
+    
+            def accuracy(obs, pi_obs, obs_pred):
+                return torch.sum(-0.5 * pi_obs * ((obs - obs_pred) ** 2))
+    
+            return complexity(state_posterior, state_prior, pi_obs, pi_prior) - accuracy(obs, pi_obs, obs_pred)
+
+
+    def update_beliefs(self, grads_map: dict, lr_mu: float = 0.05, lr_cov: float = 0.01, lr_pi: float = 0.01):
+            """
+            Applies one Euler step to all beliefs using the gradients already computed.
+            """
+            belief.euler_update_states(self.states_template, grads_map, lr_mu=lr_mu)
+            belief.euler_update_state_covariances(self.states_template, grads_map, lr_cov=lr_cov)
+            belief.euler_update_obs_precisions(self.observations_template, grads_map, lr_pi=lr_pi)
+
+    def expected_free_energy(self, pi_priors: torch.Tensor, covariances: torch.Tensor, transition_cost: torch.Tensor) -> torch.Tensor:
+        """
+        Computes G(pi) element-wise:
+        Expected ambiguity: sum(0.5 * ln(2*pi*e) - 0.5 * ln(pi_priors))
+        Risk + Preference: sum(0.5 * ln(2*pi*e * covariances)) - V(f(mu))
+        """
+        log_2pi_e = math.log(2.0 * math.pi * math.e)
+
+        def expected_ambiguity(pi_p):
+            return torch.sum(0.5 * log_2pi_e - 0.5 * torch.log(pi_p + 1e-8))
+
+        def risk(covs, v_pref):
+            # `covs` has shape [R, C] (marginal variances) -> sum of log-variances
+            log_det = torch.sum(torch.log(2.0 * math.pi * math.e * covs + 1e-8))
+            return 0.5 * log_det - v_pref
+
+        return expected_ambiguity(pi_priors) + risk(covariances, transition_cost)
+
+    def policy_selection(self) -> float:
+        """
+        Generates and evaluates an independent policy pool FOR EACH GROUP,
+        then assembles `selected_next_h` row by row using each group's winning GRU memory.
+        """
+        with torch.no_grad():
+            device = next(self.gf.parameters()).device
+            base_h = self.h_gru_list if self.h_gru_list is not None else self.gf.init_hidden(device=device)
+            assembled_next_h = [torch.zeros_like(h) for h in base_h]
+
+            total_best_G = 0.0
+
+            for layer_name, layer_data in self.states_template.items():
+                for group_name, group_data in layer_data['groups'].items():
+                    key = f"{layer_name}__{group_name}"
+                    node_idx = self.gf.key_to_idx[key]
+                    dist = group_data['distribution']
+
+                    # 1. Pool size based on this group's uncertainty
+                    pool_size = policy.compute_pool_size(
+                        dist, self.min_policies, self.max_policies, self.pool_scale
                     )
-                if not torch.isfinite(precision).all() or (precision <= 0).any():
-                    raise ValueError(
-                        f"Observation precision for '{observation_name}' must be "
-                        "finite and strictly positive."
+
+                    best_group_G = float('inf')
+                    best_group_h_row = None
+
+                    # 2. Simulate each candidate policy
+                    for k in range(pool_size):
+                        sim_states = policy.clone_states_light(self.states_template)
+                        
+                        sample_mu = dist.rsample()
+                        if sample_mu.shape != dist.mu.shape:
+                            sample_mu = sample_mu[0]  # Restores the exact shape (N, D)
+                            
+                        sim_states[layer_name]['groups'][group_name]['distribution'].mu = sample_mu
+
+
+                        sim_h = [h.clone() for h in base_h]
+                        cumulative_G = 0.0
+                        first_step_h_row = None
+                        prev_pred_hier = None
+
+                        for step in range(self.max_horizon):
+                            pred_futur, pred_hier, z_t, sim_h = self.gf(sim_states, h_gru_list=sim_h)
+
+                            if step == 0:
+                                first_step_h_row = [h[node_idx].clone() for h in sim_h]
+
+                            # Compute G using the `expected_free_energy`
+                            sim_dist = sim_states[layer_name]['groups'][group_name]['distribution']
+                            pi_p = preprocessing.get_precision_from_dist(sim_dist)
+                            covs = sim_dist.variance if getattr(sim_dist, 'variance', None) is not None else (1.0 / (pi_p + 1e-8))
+                            v_pref = self.preference_model(pred_futur["layer_1"])
+
+                            cumulative_G += self.expected_free_energy(pi_p, covs, v_pref).item()
+
+                            # Feed predicted states into the next simulated step
+                            for l_name, groups in pred_futur.items():
+                                for g_name, mu_pred in groups.items():
+                                    sim_states[l_name]['groups'][g_name]['distribution'].mu = mu_pred
+
+                            # Early stopping (temporal derivative Dy < 1 or variance divergence)
+                            if policy.check_stopping_conditions(
+                                pred_hier, prev_pred_hier, sim_states, self.observations_template, self.pref_obs_names
+                            ):
+                                break
+                            prev_pred_hier = pred_hier
+
+                        if cumulative_G < best_group_G:
+                            best_group_G = cumulative_G
+                            best_group_h_row = first_step_h_row
+
+                    # 3. Assemble the winning row into `assembled_next_h`
+                    for gru_layer_idx in range(len(assembled_next_h)):
+                        assembled_next_h[gru_layer_idx][node_idx] = best_group_h_row[gru_layer_idx]
+
+                    total_best_G += best_group_G
+
+            self.selected_next_h = assembled_next_h
+            return total_best_G
+
+    def _compute_total_free_energy(self, pred_futur: dict, pred_hier: dict, observations: dict) -> torch.Tensor:
+        """
+        Computes and sums Variational Free Energy F across all groups and children.
+        """
+        total_F = 0.0
+        for layer_name, layer_data in self.states_template.items():
+            for group_name, group_data in layer_data['groups'].items():
+                dist = group_data['distribution']
+                state_prior = pred_futur[layer_name][group_name]
+                state_posterior = dist.mu
+                D_posterior = preprocessing.get_D_posterior(state_posterior)
+                pi_prior = preprocessing.get_precision_from_dist(dist)
+
+                children = group_data['children']
+                if len(children) == 0:
+                    zero_obs = torch.zeros(1, device=state_posterior.device)
+                    unit_pi = torch.ones(1, device=state_posterior.device)
+                    total_F = total_F + self.free_energy(
+                        state_prior, state_posterior, D_posterior, pi_prior,
+                        obs=zero_obs, pi_obs=unit_pi, obs_pred=zero_obs
                     )
-                self.pi_obs[observation_name] = precision
-
-        self.pi_priors = model.init_relation_priors(self.navigator, self.pi_states)
-        self.inputs_map = preprocessing.sync_state_inputs(
-            self.D, self.Q_, self.inputs_map
-        )
-        utils.init_actions(actions, self.inputs_map)
-
-        self.pi_p, self.inputs_map = model.init_p(
-            generative_functions, self.pi_states, pi_p, self.inputs_map
-        )
-        self.pi_threshold = model.sum_priors(self.pi_states, self.navigator)
-
-    @staticmethod
-    def _atomic_torch_save(payload, path):
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, temp_name = tempfile.mkstemp(
-            prefix=path.name, suffix=".tmp", dir=str(path.parent)
-        )
-        os.close(fd)
-        try:
-            torch.save(payload, temp_name)
-            os.replace(temp_name, path)
-        finally:
-            if os.path.exists(temp_name):
-                os.unlink(temp_name)
-
-    @staticmethod
-    def _load_memory_items(path, key):
-        path = Path(path)
-        if not path.exists():
-            return []
-        try:
-            try:
-                payload = torch.load(path, map_location="cpu", weights_only=False)
-            except TypeError:
-                payload = torch.load(path, map_location="cpu")
-            items = payload.get(key, []) if isinstance(payload, dict) else payload
-            return items if isinstance(items, list) else []
-        except Exception:
-            return []
-
-    @staticmethod
-    def _load_memory_payload(path):
-        path = Path(path)
-        if not path.exists():
-            return {}
-        try:
-            try:
-                payload = torch.load(path, map_location="cpu", weights_only=False)
-            except TypeError:
-                payload = torch.load(path, map_location="cpu")
-            if isinstance(payload, dict):
-                return payload
-            if isinstance(payload, list):
-                return {"_legacy_items": payload}
-            return {}
-        except Exception:
-            return {}
-
-    def _retain_memory_item(self, path, key, item, capacity):
-        """Append to bounded shards; old records are evicted when a cap is reached."""
-        is_observation = key == "observations"
-        size_mb = (
-            self.inference_memory_max_file_size_mb if is_observation
-            else self.transition_memory_max_file_size_mb
-        )
-        max_files = (
-            self.inference_memory_max_files if is_observation
-            else self.transition_memory_max_files
-        )
-        try:
-            result = append_memory_item(
-                path,
-                key,
-                copy.deepcopy(item),
-                capacity=capacity,
-                max_file_size_bytes=int(float(size_mb) * 1024 * 1024),
-                max_files=max_files,
-            )
-            self._last_memory_storage_warning = None
-            return result
-        except ValueError as exc:
-            # Do not silently truncate an oversized observation/transition, and
-            # do not let an optional replay-memory write stop online inference.
-            self._last_memory_storage_warning = str(exc)
-            warnings.warn(str(exc), RuntimeWarning, stacklevel=2)
-            return {"stored": False, "warning": str(exc)}
-
-    def _accumulate_online_free_energy(self, free_energy):
-        """Persist the mean-reference accumulator independently of bounded retention."""
-        path = Path(self.inference_memory_path)
-        payload = self._load_memory_payload(path)
-        if "_legacy_items" in payload and "observations" not in payload:
-            payload["observations"] = payload.pop("_legacy_items")
-
-        stats = payload.get("online_free_energy_stats", {})
-        if not isinstance(stats, dict):
-            stats = {}
-        if free_energy is None:
-            return
-
-        value = float(free_energy)
-        if not math.isfinite(value):
-            return
-
-        stats["sum"] = float(stats.get("sum", 0.0)) + value
-        stats["count"] = int(stats.get("count", 0)) + 1
-        stats["mean"] = stats["sum"] / max(1, stats["count"])
-        stats["last"] = value
-        payload["online_free_energy_stats"] = stats
-        payload["version"] = max(3, int(payload.get("version", 0) or 0))
-        payload["capacity"] = int(self.inference_memory_capacity)
-        self._atomic_torch_save(payload, path)
-
-    def _offline_memory_architecture(self, snapshot=None):
-        """Describe the state-level structure present when a memory is recorded."""
-        result = {}
-        source_q = (snapshot or {}).get("Q_", getattr(self, "Q_", {})) or {}
-        state_names = list(source_q) or list(getattr(self, "states_list", []) or [])
-
-        for state_name in state_names:
-            distributions = source_q.get(state_name, [])
-            dims = []
-            for distribution in distributions or []:
-                mean = getattr(distribution, "mean", None)
-                if mean is None:
-                    mean = getattr(distribution, "loc", None)
-                if mean is None:
-                    dims.append(None)
                 else:
-                    try:
-                        dims.append(tuple(mean.shape))
-                    except Exception:
-                        dims.append(None)
+                    for child in children:
+                        c_layer = child['layer_name']
+                        c_group = child['group_name']
+                        obs, pi_obs = preprocessing.get_child_obs_and_precision(
+                            child, self.observations_template, self.states_template, observations
+                        )
+                        obs_pred = pred_hier[c_layer][c_group]
+                        total_F = total_F + self.free_energy(
+                            state_prior, state_posterior, D_posterior, pi_prior,
+                            obs, pi_obs, obs_pred
+                        )
+        return total_F
 
-            result[str(state_name)] = {
-                "under_states": len(distributions or []),
-                "distribution_shapes": dims,
-            }
-        return result
+    def compute_motor_action(self, pred_futur: dict, pred_hier: dict, observations: dict, lr_action: float = 0.1) -> dict:
+        """
+        Prepares motor observations with gradient tracking and evaluates F after the update
+        des croyances et extrait la force motrice : a = - lr_action * (dF / dy_m).
+        """
+        obs_with_motor_grads = dict(observations)
+        motor_tensors = {}
 
-    def _record_inference_observation(self, observations, surprise=None):
-        if not isinstance(observations, dict):
-            return
-        item = {
-            "observation": copy.deepcopy(observations),
-            "architecture": self._offline_memory_architecture(),
-            "surprise": float(surprise or 0.0),
-        }
-        self._retain_memory_item(
-            self.inference_memory_path, "observations", item,
-            self.inference_memory_capacity
+        for obs_name, obs_mod in self.observations_template.items():
+            if getattr(obs_mod, 'is_motor', False):
+                device = obs_mod.base_precision.device
+                dtype = obs_mod.base_precision.dtype
+                val = observations.get(obs_name, None)
+
+                if val is not None:
+                    y_m = val.clone().detach().to(device=device, dtype=dtype).requires_grad_(True)
+                else:
+                    y_m = torch.zeros(obs_mod.size, device=device, dtype=dtype, requires_grad=True)
+
+                obs_with_motor_grads[obs_name] = y_m
+                motor_tensors[obs_name] = y_m
+
+        actions = {}
+        if not motor_tensors:
+            return actions
+
+        # Compute F using the freshly updated beliefs
+        total_F_updated = self._compute_total_free_energy(pred_futur, pred_hier, obs_with_motor_grads)
+
+        motor_names = list(motor_tensors.keys())
+        motor_inputs = list(motor_tensors.values())
+        grads = torch.autograd.grad(
+            outputs=total_F_updated,
+            inputs=motor_inputs,
+            allow_unused=True
         )
 
-    def _record_transition(self, initial_state, action, next_state, surprise=None):
-        item = {
-            "initial_state": copy.deepcopy(initial_state),
-            "action": copy.deepcopy(action),
-            "next_state": copy.deepcopy(next_state),
-            "architecture": {
-                "initial": self._offline_memory_architecture(initial_state),
-                "next": self._offline_memory_architecture(next_state),
-            },
-            "surprise": (
-                float(surprise)
-                if surprise is not None and math.isfinite(float(surprise))
-                else None
-            ),
-        }
-        self._retain_memory_item(
-            self.transition_memory_path,
-            "transitions",
-            item,
-            getattr(self, "transition_memory_capacity", self.inference_memory_capacity),
+        for name, grad_ym in zip(motor_names, grads):
+            if grad_ym is not None:
+                actions[name] = -lr_action * grad_ym.detach()
+            else:
+                actions[name] = torch.zeros_like(motor_tensors[name])
+
+        return actions
+
+    def inference(self, observations: dict, lr_action: float = 0.1):
+        # 1. Select the policy BEFORE updating beliefs
+        best_G = self.policy_selection()
+
+        # 2. Enable gradients on the actual beliefs
+        belief_params = belief.enable_belief_grads(
+            states_template=self.states_template,
+            observations_template=self.observations_template
         )
 
-    def inference(self, observations):
-        (
-            observations,
-            self.pi_obs,
-            self.pi_obs_substitued,
-        ) = preprocessing.handle_missing_observations(
-            observations,
-            self.pi_obs,
-            self.pi_obs_substitued,
-            navigator=self.navigator,
+        # Prepare motor observations with gradient tracking
+        obs_for_F = dict(observations)
+        motor_names, motor_inputs = [], []
+        for obs_name, obs_mod in self.observations_template.items():
+            if getattr(obs_mod, 'is_motor', False):
+                device = obs_mod.base_precision.device
+                dtype = obs_mod.base_precision.dtype
+                val = observations.get(obs_name, None)
+                y_m = (
+                    val.clone().detach().to(device=device, dtype=dtype)
+                    if val is not None
+                    else torch.zeros(obs_mod.size, device=device, dtype=dtype)
+                ).requires_grad_(True)
+                obs_for_F[obs_name] = y_m
+                motor_names.append(obs_name)
+                motor_inputs.append(y_m)
+
+        # 3. SINGLE forward pass through the generative model
+        pred_futur, pred_hier, z_t, next_h = self.gf(
+            self.states_template,
+            h_gru_list=self.selected_next_h
+        )
+        self.h_gru_list = [h.detach() for h in next_h]
+
+        # 4. SINGLE global F calculation
+        total_F = self._compute_total_free_energy(pred_futur, pred_hier, obs_for_F)
+
+        # 5. SINGLE backpropagation: simultaneously computes dF/d(beliefs) AND dF/d(y_m)
+        all_inputs = belief_params + motor_inputs
+        all_grads = torch.autograd.grad(
+            outputs=total_F,
+            inputs=all_inputs,
+            allow_unused=True
         )
 
-        for motors in self.beliefs_update(observations):
-            yield f"action motor: {motors}"
+        # Separate belief gradients from motor gradients
+        belief_grads = all_grads[:len(belief_params)]
+        motor_grads = all_grads[len(belief_params):]
 
-        current_state = {
-            "Q_": copy.deepcopy(self.Q_),
-            "inputs_map": copy.deepcopy(self.inputs_map),
-            "pi_states": copy.deepcopy(self.pi_states),
-            "pi_priors": copy.deepcopy(self.pi_priors),
-            "pi_obs": copy.deepcopy(self.pi_obs),
-            "pi_obs_substitued": copy.deepcopy(self.pi_obs_substitued),
-            "pi_threshold": copy.deepcopy(self.pi_threshold),
+        # 6. Update beliefs via `update_beliefs`, then clear gradients
+        grads_map = {param: grad for param, grad in zip(belief_params, belief_grads)}
+        self.update_beliefs(grads_map)
+        belief.disable_belief_grads(belief_params)
+
+        # 7. Immediately extract motor actions : a = - lr_action * (dF / dy_m)
+        motor_actions = {
+            name: (-lr_action * grad.detach() if grad is not None else torch.zeros_like(inp))
+            for name, inp, grad in zip(motor_names, motor_inputs, motor_grads)
         }
 
-        surprise_values = [
-            value for value in self._last_inference_free_energy.values()
-            if isinstance(value, (int, float)) and math.isfinite(value)
-        ]
-        observation_surprise = sum(surprise_values) if surprise_values else None
+        return total_F.item(), best_G, motor_actions
 
-        if self._pending_transition is not None:
-            self._record_transition(
-                self._pending_transition["initial_state"],
-                self._pending_transition.get("action"),
-                current_state,
-                surprise=observation_surprise,
-            )
-
-        self._accumulate_online_free_energy(observation_surprise)
-        self._record_inference_observation(observations, observation_surprise)
-
-        policy_selected = self.policy_selection()
-        action = policy_selected.get("action") if isinstance(policy_selected, dict) else None
-        self._pending_transition = {"initial_state": current_state, "action": action}
-        yield f"policy selected: {policy_selected}"
-
-    def free_energy(
+    
+    
+    def offline(
         self,
-        state_prior,
-        state_posterior,
-        D_poresterior,
-        pi_prior,
-        actual,
-        pi_obs,
-        gamma_obs,
-        prediction,
+        train_sequences: list,
+        val_sequences: list,
+        lr: float = 1e-3,
+        batch_size: int = 32,
+        diag_steps: int = 20,
+        f_min_target: float = 10.0,
+        stagnation_tol: float = 0.05,
+        overfit_ratio_threshold: float = 1.25,
+        prune_tolerance: float = 0.05,
+        prune_step_ratio: float = 0.10,
+        max_epochs: int = 100,
+        tol_conv: float = 1e-4,
     ):
-        def complexity(state_posterior, state_prior, gamma_obs, pi_prior):
-            return (
-                torch.sum(
-                    0.5 * pi_prior
-                    * ((state_posterior + D_poresterior - state_prior) ** 2)
-                )
-                - torch.sum(0.5 * gamma_obs)
-                - torch.sum(0.5 * torch.log(pi_prior))
+        """
+        Runs and configures offline learning of the generative model.
+
+        Phase 1: sequential replay with gradient accumulation
+                over mini-batches.
+        Phase 2: overfitting / underfitting diagnostics,
+                Taylor pruning or structural expansion.
+        """
+
+        from offline_learning import OfflineLearner
+
+        if batch_size < 1:
+            raise ValueError("batch_size must be greater than or equal to 1.")
+
+        if stagnation_tol < 0:
+            raise ValueError("stagnation_tol cannot be negative.")
+
+        # Create the learner if it does not exist yet
+        if not hasattr(self, "offline_learner") or self.offline_learner is None:
+            self.offline_learner = OfflineLearner(
+                agent=self,
+                lr=lr,
+                batch_size=batch_size,
+                diag_steps=diag_steps,
+                f_min_target=f_min_target,
+                stagnation_tol=stagnation_tol,
+                overfit_ratio_threshold=overfit_ratio_threshold,
+                prune_tolerance=prune_tolerance,
+                prune_step_ratio=prune_step_ratio,
             )
 
-        def accuracy(actual, pi_obs, prediction):
-            return torch.sum(-0.5 * pi_obs * ((actual - prediction) ** 2))
+        else:
+            # Update parameters if offline() is called again
+            self.offline_learner.lr = lr
+            self.offline_learner.batch_size = batch_size
+            self.offline_learner.diag_steps = diag_steps
+            self.offline_learner.f_min_target = f_min_target
+            self.offline_learner.stagnation_tol = stagnation_tol
+            self.offline_learner.overfit_ratio_threshold = overfit_ratio_threshold
+            self.offline_learner.prune_tolerance = prune_tolerance
+            self.offline_learner.prune_step_ratio = prune_step_ratio
 
-        return complexity(
-            state_posterior, state_prior, gamma_obs, pi_prior
-        ) - accuracy(actual, pi_obs, prediction)
+            # Rebuild the optimizer with the current parameters
+            self.offline_learner._rebuild_optimizer()
 
-    def beliefs_update(self, observations):
-        self._last_inference_free_energy = {}
-        layers_list = self.navigator.layers()
-
-        for layer in layers_list:
-            states_of_layer = self.navigator.states_by_layer(layer)
-            F_layer_list = []
-            pi_priors_list = []
-
-            for state_name in states_of_layer:
-                prepared = preprocessing.preprocessing_layer_for_free_energy(
-                    state_name,
-                    self.navigator,
-                    self.functions_map,
-                    self.inputs_map,
-                    self.Q_,
-                    self.pi_priors,
-                    self.pi_obs,
-                    observations,
-                    self.states_list,
-                    state_min=self.min_state_value,
-                    state_max=self.max_state_value,
-                    observation_bounds=self.observation_bounds
-                )
-
-                gamma_obs = torch.log(prepared["pi_obs"]).requires_grad_(True)
-                F = self.free_energy(
-                    prepared["state_prior"],
-                    prepared["state_posterior"].requires_grad_(True),
-                    prepared["f_transition"],
-                    prepared["pi_prior"].requires_grad_(True),
-                    prepared["actual"],
-                    prepared["pi_obs"],
-                    gamma_obs,
-                    prepared["prediction"].requires_grad_(True)
-                )
-
-                try:
-                    self._last_inference_free_energy[state_name] = float(
-                        F.detach().cpu().item()
-                    )
-                except Exception:
-                    self._last_inference_free_energy[state_name] = float("inf")
-
-                motors = self.motor_command(state_name, F, prepared["prediction"])
-
-                new_posterior = inference.euler_update(
-                    prepared["state_posterior"],
-                    0.1,
-                    F,
-                    max_grad_norm=self.max_grad_norm,
-                )
-
-                self.pi_obs = inference.update_pi_obs(
-                    self.navigator,
-                    self.pi_obs,
-                    gamma_obs,
-                    F,
-                    self.Q_,
-                    state_name,
-                    min_precision=self.min_obs_precision,
-                    max_precision=self.max_obs_precision,
-                    dt=0.1,
-                    lr_obs=self.lr_obs,
-                )
-
-                new_posterior_init_size = new_posterior.reshape(
-                    prepared["state_posterior_init_size"].shape
-                )
-                state_posterior_init_size = prepared["state_posterior"].reshape(
-                    prepared["state_posterior_init_size"].shape
-                )
-
-                new_precision_hessian = inference.second_derivative_F(
-                    state_posterior_init_size, F
-                )
-
-                Q = inference.update_distributions(
-                    new_precision_hessian.detach(),
-                    new_posterior_init_size.detach(),
-                    self.Q_[state_name],
-                    min_state_value=self.min_state_value,
-                    max_state_value=self.max_state_value,
-                    min_precision=self.min_precision,
-                    max_precision=self.max_precision,
-                    eps=self.numerical_eps,
-                )
-                self.Q_[state_name] = Q
-
-                inference.update_pi_prior(
-                    self.pi_states,
-                    self.pi_priors,
-                    new_precision_hessian,
-                    state_name,
-                    min_precision=self.min_precision,
-                    max_precision=self.max_precision,
-                    eps=self.numerical_eps,
-                )
-
-                if f"pi_{state_name}" in self.inputs_map:
-                    self.inputs_map[f"pi_{state_name}"] = self.pi_states[state_name]
-
-                F_layer_list.append(F)
-                pi_priors_list.append(prepared["pi_prior"])
-
-                if motors:
-                    yield motors
-
-            F_layer = torch.stack(F_layer_list).sum()
-            threshold = (1 / F_layer) < self.pi_threshold[layer]
-
-            new_pi_threshold = inference.update_threshold(
-                pi_priors_list, F_layer_list,
-                self.pi_threshold[layer], dt=0.1, k=1.0
-            )
-            self.pi_threshold[layer] = new_pi_threshold.detach()
-
-            if not threshold:
-                break
-
-        self.inputs_map = preprocessing.sync_state_inputs(
-            self.D, self.Q_, self.inputs_map
+        # Run offline learning
+        self.offline_learner.train_offline(
+            train_sequences=train_sequences,
+            val_sequences=val_sequences,
+            max_epochs=max_epochs,
+            tol_conv=tol_conv,
         )
 
-    def execepted_free_energy(self, pi_priors, variances, transition_cost):
-        def excepted_ambiguity(pi_priors):
-            gaussian_entropy = 0.5 * math.log(2 * math.e * math.pi)
-            log_prior_precision = 0.5 * torch.log(pi_priors)
-            return torch.sum(gaussian_entropy - log_prior_precision)
+        # Reset GRU memory after training
+        self.h_gru_list = None
+        self.selected_next_h = None
 
-        def risk(variances, transition_cost):
-            log_det = torch.logdet(2 * torch.pi * torch.e * variances)
-            return torch.sum(0.5 * log_det - transition_cost)
-
-        return excepted_ambiguity(pi_priors) + risk(variances, transition_cost)
-
-    def policy_selection(self):
-        i = 0
-        while True:
-            i += 1
-            if i >= self.max_policies_iter:
-                raise RuntimeError(
-                    f"Policy selection exceeded the limit of "
-                    f"{self.max_policies_iter} iterations. "
-                    "Interrupted to prevent an infinite loop."
-                )
-
-            policies_candidats = model_components.get_policy_candidates(
-                self.navigator,
-                self.functions_map,
-                self.inputs_map,
-                self.states_list,
-                self.Q_,
-            )
-            admited_candidats = []
-            is_policy_finded = False
-
-            for state_name, policy_values in policies_candidats.items():
-                local_Q_ = copy.deepcopy(self.Q_)
-                local_inputs_map = copy.deepcopy(self.inputs_map)
-
-                for action_t in policy_values.policy.policy[0]:
-                    if torch.sum(action_t) != 1:
-                        break
-
-                    state_parents, action_name = (
-                        preprocessing.get_one_hot_action_parents(
-                            action_t, self.actions_id, self.navigator
-                        )
-                    )
-
-                    for parent_of_action in state_parents:
-                        all_action_of_state = self.navigator.child_nodes(
-                            parent_of_action, node_type="action"
-                        )
-
-                        if action_name not in all_action_of_state:
-                            continue
-
-                        local_inputs_map[parent_of_action].requires_grad_(True)
-                        prepared = preprocessing.preprocessing_for_excepted_free_energy(
-                            all_action_of_state,
-                            action_name,
-                            parent_of_action,
-                            local_inputs_map,
-                            self.pi_states,
-                            self.navigator,
-                            self.functions_map,
-                            local_Q_,
-                            self.states_list,
-                            state_min=self.min_state_value,
-                            state_max=self.max_state_value,
-                            observation_bounds=self.observation_bounds,
-                            reward_min=self.min_reward_value,
-                            reward_max=self.max_reward_value,
-                        )
-
-                        G_posterior = self.execepted_free_energy(
-                            prepared["pi_priors"],
-                            prepared["co_variances"],
-                            prepared["transition_cost"],
-                        )
-
-                        new_precision = inference.seconde_derivative_from_output(
-                            prepared["temporal_pred"],
-                            local_inputs_map[parent_of_action],
-                            min_precision=self.min_precision,
-                            max_precision=self.max_precision,
-                            eps=self.numerical_eps,
-                        )
-
-                        Q = inference.update_distributions(
-                            new_precision.detach(),
-                            prepared["temporal_pred"].detach(),
-                            local_Q_[parent_of_action],
-                            min_state_value=self.min_state_value,
-                            max_state_value=self.max_state_value,
-                            min_precision=self.min_precision,
-                            max_precision=self.max_precision,
-                            eps=self.numerical_eps,
-                        )
-                        local_Q_[parent_of_action] = Q
-
-                G_prior = policy_values.policy.G
-
-                try:
-                    pi_p = self.pi_p[state_name].requires_grad_(True)
-                    error_eps = inference.policy_error(
-                        G_prior,
-                        G_posterior,
-                        pi_p,
-                        max_policy=self.max_policy_error,
-                    )
-
-                    if error_eps <= 1:
-                        first_action = policy_values.policy.policy[0][0]
-                        admited_candidats.append([first_action, G_posterior])
-                    else:
-                        self.inputs_map[f"error_{state_name}"] = error_eps.detach()
-                except UnboundLocalError:
-                    pass
-
-            # Update policy precision using the last evaluated policy,
-            # as in the original implementation.
-            try:
-                next_pi_p = utils.update_wih_grad_desc(
-                    pi_p, error_eps, dt=0.1, k=self.lr_policies
-                )
-                self.pi_p[state_name] = next_pi_p.detach()
-            except UnboundLocalError:
-                break
-
-            if admited_candidats:
-                best_candidat = min(admited_candidats, key=lambda item: item[1])
-                is_policy_finded = True
-
-            if is_policy_finded:
-                action_group, new_action_oh = inference.update_current_action(
-                    best_candidat, self.actions_id, self.navigator
-                )
-                self.inputs_map[action_group[0]] = new_action_oh
-                self.inputs_map[f"error_{state_name}"] = (
-                    1/self.pi_p[state_name].detach().item()
-                )
-
-                first_action = policy_values.policy.policy[0][0]
-                _, first_action_name = preprocessing.get_one_hot_action_parents(
-                    first_action, self.actions_id, self.navigator
-                )
-
-                return {
-                    "action": first_action_name,
-                    "G_prior": G_prior,
-                    "G_posterior": G_posterior.detach().item(),
-                }
-
-    def motor_command(self, current_state, F, g_output):
-        states = self.navigator.states_with_motors()
-        if current_state not in states:
-            return {}
-
-        motors_name = self.navigator.motors_by_state(current_state)
-        outputs_g_name = self.navigator.output_g(current_state)
-        motors_indexes = [
-            (motor, outputs_g_name.index(motor))
-            for motor in motors_name
-            if motor in outputs_g_name
-        ]
-
-        if not motors_indexes:
-            return {}
-
-        new_y = utils.update_wih_grad_desc(
-            g_output, F, dt=0.1, k=self.lr_motors
-        )
-        return {
-            name: new_y[index].detach().item()
-            for name, index in motors_indexes
-        }
-
-    def training_offline(
-        self,
-        observations,
-        config=None,
-        *,
-        test_observations=None,
-        rebuild_callback=None,
-        motor_fn=None,
-        motor_train_fn=None,
-    ):
-        """Run one iteration of the three-macro-phase offline trainer."""
-        from .offline_training.offline import OfflineTrainer
-
-        trainer = getattr(self, "_offline_trainer", None)
-        if trainer is None:
-            trainer = OfflineTrainer(self, config=config)
-            self._offline_trainer = trainer
-        elif config is not None:
-            from .offline_training.offline import OfflineConfig
-            trainer.config = (
-                config
-                if isinstance(config, OfflineConfig)
-                else OfflineConfig(**config)
-            )
-            trainer._validate_config()
-
-        return trainer.step(
-            observations,
-            test_observations=test_observations,
-            rebuild_callback=rebuild_callback,
-            motor_fn=motor_fn,
-            motor_train_fn=motor_train_fn,
-        )
-
-    def offline(self, observations, config=None, **kwargs):
-        """Backward-compatible short alias for training_offline()."""
-        return self.training_offline(observations, config=config, **kwargs)
