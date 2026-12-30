@@ -95,16 +95,23 @@ val_seqs = [
     [{"obs1": torch.randn(600), "obs2": torch.tensor(1.1), "obs_moteur": torch.tensor(0.05)} for _ in range(32)],
 ]
 
+print("gf : ", agent_test.gf)
 # Launch directly from the agent with your custom parameters
 agent_test.offline(
     train_sequences=train_seqs,
     val_sequences=val_seqs,
     lr=1e-3,
     batch_size=32,
-    diag_steps=4,
-    f_min_target=50.0,
-    overfit_ratio_threshold=1.2,
+    max_epochs=500,
+    tol_conv=0.0001,
+    patience=5,
+    overfit_ratio_threshold=1.25,  # <-- Valeur normale : pas de sur-apprentissage au Cycle 1
+    max_expansions=1,              # <-- Déclenche l'expansion au Cycle 2
+    min_gain_ratio=0.01,           # <-- Seuil de gain minimal (1%) pour valider l'expansion
+    prune_step_ratio=0.10,
     prune_tolerance=0.05,
-    max_epochs=10
 )
 
+
+print("states_template final: ", agent_test.states_template)
+print("gf final: ", agent_test.gf)

@@ -1,0 +1,442 @@
+from __future__ import annotations
+
+from typing import Any, Sequence
+import torch
+import torch.nn as nn
+
+from state import GeneralizedMatrixNormal
+from generative_model import HierarchicalGraphRSSM
+from model import init_world_states
+
+# Shared architectural keys used to re-instantiate HierarchicalGraphRSSM
+GF_ARCH_KEYS = (
+    "latent_dim",
+    "mlp_hidden_dim",
+    "in_mlp_layers",
+    "out_mlp_layers",
+    "enc_gnn_layers",
+    "pred_gnn_layers",
+    "gru_layers",
+    "predict_motor",
+)
+
+
+class OverfittingPruner:
+    """
+    Phase 2A (Overfitting): Standalone structural pruning and reconstruction class.
+
+    Lightens the generative model (`gf`) and state hierarchy (`states_template`, excluding layer 1)
+    by removing the least influential structural elements according to a Taylor expansion:
+      - Weights (w): score = | (dF / dw) * w |
+      - States (mu_n): score = | dF / d_mu_n |
+
+    Key parameters:
+        overfit_ratio_threshold (float, default 1.25):
+            Maximum allowed gap factor between F_val and F_train to trigger pruning
+            (e.g., 1.25 triggers if F_val exceeds F_train by more than 25%).
+        prune_step_ratio (float, default 0.10):
+            Quantile step size of the least influential elements removed at each progressive
+            trial (e.g., 0.10 tests 10%, then 20%, 30%, etc.).
+        prune_tolerance (float, default 0.05):
+            Maximum accepted relative degradation margin on F_val compared to the initial F_val
+            (e.g., 0.05 allows up to +5% on F_val before stopping and restoring the last valid state).
+    """
+
+    def __init__(
+        self,
+        agent: Any,
+        prune_step_ratio: float = 0.10,
+        prune_tolerance: float = 0.05,
+        overfit_ratio_threshold: float = 1.25,
+    ) -> None:
+        if not 0.0 < prune_step_ratio < 1.0:
+            raise ValueError("prune_step_ratio must be in (0, 1).")
+        if prune_tolerance < 0.0:
+            raise ValueError("prune_tolerance cannot be negative.")
+
+        self.agent = agent
+        self.prune_step_ratio = prune_step_ratio
+        self.prune_tolerance = prune_tolerance
+        self.overfit_ratio_threshold = overfit_ratio_threshold
+
+    def _get_gf_kwargs(self) -> dict[str, Any]:
+        """Automatically extracts architectural hyperparameters from `agent.gf` or `agent`."""
+        return {
+            key: getattr(self.agent.gf, key, getattr(self.agent, key))
+            for key in GF_ARCH_KEYS
+            if hasattr(self.agent.gf, key) or hasattr(self.agent, key)
+        }
+
+    def _evaluate_candidate(
+        self,
+        candidate_gf: nn.Module,
+        candidate_states: dict,
+        val_sequences: Sequence[Sequence[Any]],
+    ) -> float:
+        """Evaluates the average F_val of a candidate pair (gf, states_template) without modifying weights."""
+        candidate_gf.eval()
+        total_f = 0.0
+        valid_count = 0
+
+        # Temporarily back up agent references for `_compute_total_free_energy`
+        prev_states = self.agent.states_template
+        self.agent.states_template = candidate_states
+
+        try:
+            with torch.no_grad():
+                for seq in val_sequences:
+                    if not seq:
+                        continue
+                    h_gru = None
+                    seq_f = 0.0
+                    for obs_t in seq:
+                        pred_futur, pred_hier, _, next_h = candidate_gf(
+                            candidate_states, h_gru_list=h_gru
+                        )
+                        loss_f = self.agent._compute_total_free_energy(
+                            pred_futur, pred_hier, obs_t
+                        )
+                        seq_f += float(loss_f.item())
+                        h_gru = next_h
+
+                    total_f += seq_f / len(seq)
+                    valid_count += 1
+        finally:
+            self.agent.states_template = prev_states
+
+        return total_f / max(1, valid_count)
+
+    def compute_taylor_scores(
+        self,
+        gf: nn.Module,
+        states_template: dict,
+        val_sequences: Sequence[Sequence[Any]],
+    ) -> tuple[dict[str, torch.Tensor], dict[tuple[str, str], torch.Tensor]]:
+        """
+        Computes Taylor influence scores:
+          - Weights: | (dF / dw) * w |
+          - States (excluding layer 1): | dF / d_mu_n |
+        """
+        gf.eval()
+        gf.zero_grad(set_to_none=True)
+
+        total_steps = sum(len(seq) for seq in val_sequences)
+        if total_steps == 0:
+            raise ValueError("Validation sequences are empty.")
+
+        state_mus: dict[tuple[str, str], torch.Tensor] = {}
+        state_grad_accum: dict[tuple[str, str], torch.Tensor] = {}
+        for l_name, l_data in states_template.items():
+            if l_data.get("layer", 1) == 1:
+                continue
+            for g_name, g_data in l_data["groups"].items():
+                mu = g_data["distribution"].mu
+                mu.requires_grad_(True)
+                state_mus[(l_name, g_name)] = mu
+                state_grad_accum[(l_name, g_name)] = torch.zeros_like(mu)
+
+        for seq in val_sequences:
+            if not seq:
+                continue
+            h_gru = None
+            seq_loss = None
+
+            for obs_t in seq:
+                pred_futur, pred_hier, _, next_h = gf(states_template, h_gru_list=h_gru)
+                loss_f = self.agent._compute_total_free_energy(pred_futur, pred_hier, obs_t)
+                seq_loss = loss_f if seq_loss is None else seq_loss + loss_f
+                h_gru = next_h
+
+            if seq_loss is not None:
+                (seq_loss / total_steps).backward()
+                with torch.no_grad():
+                    for key, mu in state_mus.items():
+                        if mu.grad is not None:
+                            state_grad_accum[key] += mu.grad.abs()
+                            mu.grad.zero_()
+
+        weight_scores: dict[str, torch.Tensor] = {}
+        with torch.no_grad():
+            for name, param in gf.named_parameters():
+                if param.requires_grad and param.grad is not None:
+                    weight_scores[name] = (param.grad.detach() * param.detach()).abs()
+
+        state_scores: dict[tuple[str, str], torch.Tensor] = {
+            key: grad_sum.sum(dim=-1) for key, grad_sum in state_grad_accum.items()
+        }
+
+        for mu in state_mus.values():
+            mu.requires_grad_(False)
+        gf.zero_grad(set_to_none=True)
+
+        return weight_scores, state_scores
+
+    @staticmethod
+    def _extract_world_config(states_template: dict) -> dict:
+        """Extracts a configuration compatible with `init_world_states`."""
+        config = {}
+        for l_name, l_data in states_template.items():
+            groups_cfg = {}
+            for g_name, g_data in l_data["groups"].items():
+                mu = g_data["distribution"].mu
+                g_cfg = {
+                    "state_size": int(mu.shape[0]),
+                    "cgm_size": int(mu.shape[1]),
+                }
+                if g_data.get("children"):
+                    g_cfg["children"] = [dict(c) for c in g_data["children"]]
+                groups_cfg[g_name] = g_cfg
+            config[l_name] = {
+                "layer": l_data["layer"],
+                "groups": groups_cfg,
+            }
+        return config
+
+
+    def _rebuild_pruned_architecture(
+        self,
+        old_gf: nn.Module,
+        old_states: dict,
+        observations_template: dict,
+        weight_masks: dict[str, torch.Tensor],
+        kept_state_indices: dict[tuple[str, str], torch.Tensor],
+        gf_kwargs: dict,
+    ) -> tuple[nn.Module, dict]:
+        """Cleanly rebuilds `states_template` and `gf` while transferring retained values."""
+        new_config = self._extract_world_config(old_states)
+
+        sorted_layers = sorted(
+            [k for k, v in new_config.items() if v.get("layer", 1) > 1],
+            key=lambda k: new_config[k]["layer"],
+            reverse=True,
+        )
+
+        for l_name in sorted_layers:
+            groups_to_remove = []
+            for g_name in list(new_config[l_name]["groups"].keys()):
+                keep_idx = kept_state_indices.get((l_name, g_name))
+                if keep_idx is None:
+                    continue
+
+                if len(keep_idx) == 0:
+                    groups_to_remove.append(g_name)
+                else:
+                    new_config[l_name]["groups"][g_name]["state_size"] = int(len(keep_idx))
+
+            for g_name in groups_to_remove:
+                deleted_children = new_config[l_name]["groups"][g_name].get("children", [])
+                for other_l in new_config.values():
+                    for other_g in other_l["groups"].values():
+                        relinked = []
+                        for ch in other_g.get("children", []):
+                            if ch["layer_name"] == l_name and ch["group_name"] == g_name:
+                                relinked.extend(deleted_children)
+                            else:
+                                relinked.append(ch)
+                        other_g["children"] = relinked
+                del new_config[l_name]["groups"][g_name]
+
+            if len(new_config[l_name]["groups"]) == 0:
+                del new_config[l_name]
+
+        new_states = init_world_states(new_config, observations=observations_template)
+
+        with torch.no_grad():
+            for l_name, l_data in new_states.items():
+                for g_name, g_data in l_data["groups"].items():
+                    old_dist = old_states[l_name]["groups"][g_name]["distribution"]
+                    keep_idx = kept_state_indices.get((l_name, g_name))
+
+                    if keep_idx is None or l_data.get("layer", 1) == 1:
+                        g_data["distribution"] = GeneralizedMatrixNormal(
+                            old_dist.mu.detach().clone(),
+                            old_dist.row_cov.detach().clone(),
+                            old_dist.col_cov.detach().clone(),
+                        )
+                    else:
+                        g_data["distribution"] = GeneralizedMatrixNormal(
+                            old_dist.mu[keep_idx].detach().clone(),
+                            old_dist.row_cov[keep_idx][:, keep_idx].detach().clone(),
+                            old_dist.col_cov[keep_idx].detach().clone(),
+                        )
+
+        new_gf = HierarchicalGraphRSSM(
+            states_template=new_states,
+            observations_template=observations_template,
+            **gf_kwargs,
+        )
+
+        old_state_dict = old_gf.state_dict()
+        new_state_dict = new_gf.state_dict()
+
+        with torch.no_grad():
+            for name, new_tensor in new_state_dict.items():
+                if name not in old_state_dict:
+                    continue
+
+                old_tensor = old_state_dict[name].detach().clone()
+                if name in weight_masks:
+                    old_tensor = old_tensor * weight_masks[name].to(old_tensor.dtype)
+
+                if old_tensor.shape == new_tensor.shape:
+                    new_state_dict[name].copy_(old_tensor)
+                elif old_tensor.ndim == new_tensor.ndim:
+                    slices = tuple(
+                        slice(0, min(o, n))
+                        for o, n in zip(old_tensor.shape, new_tensor.shape)
+                    )
+                    new_state_dict[name][slices].copy_(old_tensor[slices])
+
+        new_gf.load_state_dict(new_state_dict)
+        return new_gf, new_states
+
+    @staticmethod
+    def _physically_compact_gf(gf: nn.Module) -> None:
+        """
+        Physically compresses `nn.Sequential` blocks in `gf` at the end of pruning:
+          1. Removes vertical expansion layers (`identity_expand_*`) that have become zeroed out.
+          2. Physically slices all hidden neurons whose input or output weights
+             are entirely 0.0 (genuinely reduces RAM usage and compute time).
+        """
+        with torch.no_grad():
+            # 1. Remove 100% zeroed vertical identity layers
+            for mod in gf.modules():
+                if isinstance(mod, nn.ModuleDict):
+                    for _, seq in mod.items():
+                        if isinstance(seq, nn.Sequential):
+                            dead_layers = [
+                                name for name, child in seq.named_children()
+                                if name.startswith("identity_expand_")
+                                and isinstance(child, nn.Linear)
+                                and child.weight.abs().sum().item() == 0.0
+                            ]
+                            for name in dead_layers:
+                                delattr(seq, name)
+
+            # 2. Physically slice 100% dead hidden neurons in each Sequential
+            for module in gf.modules():
+                if not isinstance(module, nn.Sequential):
+                    continue
+
+                lin_indices = [i for i, m in enumerate(module) if isinstance(m, nn.Linear)]
+                for pos in range(len(lin_indices) - 1):
+                    curr = module[lin_indices[pos]]
+                    nxt = module[lin_indices[pos + 1]]
+                    if curr.out_features != nxt.in_features:
+                        continue
+
+                    # A neuron is alive if it both receives AND emits at least one non-zero signal
+                    alive_out = curr.weight.abs().sum(dim=1) > 0
+                    alive_in = nxt.weight.abs().sum(dim=0) > 0
+                    keep = torch.where(alive_out & alive_in)[0]
+
+                    # Keep at least 1 neuron to preserve signal flow continuity
+                    if 0 < len(keep) < curr.out_features:
+                        curr.weight = nn.Parameter(curr.weight[keep].clone())
+                        if curr.bias is not None:
+                            curr.bias = nn.Parameter(curr.bias[keep].clone())
+                        curr.out_features = len(keep)
+
+                        # Synchronize LayerNorm layers located between `curr` and `nxt`
+                        for b_idx in range(lin_indices[pos] + 1, lin_indices[pos + 1]):
+                            b_mod = module[b_idx]
+                            if isinstance(b_mod, nn.LayerNorm):
+                                b_mod.normalized_shape = (len(keep),)
+                                if b_mod.weight is not None:
+                                    b_mod.weight = nn.Parameter(b_mod.weight[keep].clone())
+                                if b_mod.bias is not None:
+                                    b_mod.bias = nn.Parameter(b_mod.bias[keep].clone())
+
+                        nxt.weight = nn.Parameter(nxt.weight[:, keep].clone())
+                        nxt.in_features = len(keep)
+
+    def run(
+        self,
+        val_sequences: Sequence[Sequence[Any]],
+        f_train: float | None = None,
+    ) -> bool:
+        """
+        Diagnoses and prunes `self.agent` directly if needed.
+        Returns `True` if the model was pruned, `False` otherwise.
+        """
+        gf = self.agent.gf
+        states_template = self.agent.states_template
+        observations_template = self.agent.observations_template
+        gf_kwargs = self._get_gf_kwargs()
+
+        f_val_initial = self._evaluate_candidate(gf, states_template, val_sequences)
+
+        if f_train is not None:
+            overfit_limit = f_train + abs(f_train) * (self.overfit_ratio_threshold - 1.0)
+            if f_val_initial <= overfit_limit:
+                print(
+                    f"[OverfittingPruner] No overfitting detected "
+                    f"(F_val={f_val_initial:.4f} <= {overfit_limit:.4f})."
+                )
+                return False
+
+        f_val_limit = f_val_initial + abs(f_val_initial) * self.prune_tolerance
+        print(
+            f"[OverfittingPruner] Starting pruning | "
+            f"Initial F_val={f_val_initial:.4f} | Limit={f_val_limit:.4f}"
+        )
+
+        weight_scores, state_scores = self.compute_taylor_scores(
+            gf, states_template, val_sequences
+        )
+        if not weight_scores and not state_scores:
+            return False
+
+        all_scores = torch.cat(
+            [s.reshape(-1) for s in weight_scores.values() if s.numel() > 0]
+            + [s.reshape(-1) for s in state_scores.values() if s.numel() > 0]
+        )
+
+        best_gf = gf
+        best_states = states_template
+        was_pruned = False
+
+        fraction = self.prune_step_ratio
+        while fraction < 1.0:
+            threshold = torch.quantile(all_scores, fraction).item()
+
+            candidate_w_masks = {
+                name: (score > threshold) for name, score in weight_scores.items()
+            }
+            candidate_s_indices = {
+                key: torch.where(score > threshold)[0]
+                for key, score in state_scores.items()
+            }
+
+            candidate_gf, candidate_states = self._rebuild_pruned_architecture(
+                old_gf=gf,
+                old_states=states_template,
+                observations_template=observations_template,
+                weight_masks=candidate_w_masks,
+                kept_state_indices=candidate_s_indices,
+                gf_kwargs=gf_kwargs,
+            )
+
+            f_val_candidate = self._evaluate_candidate(
+                candidate_gf, candidate_states, val_sequences
+            )
+            print(f"  Quantile={fraction:.0%} | F_val={f_val_candidate:.4f}")
+
+            if f_val_candidate <= f_val_limit:
+                best_gf = candidate_gf
+                best_states = candidate_states
+                was_pruned = True
+                fraction += self.prune_step_ratio
+            else:
+                print(
+                    "[OverfittingPruner] Tolerance threshold exceeded; "
+                    "keeping last valid model."
+                )
+                break
+
+        if was_pruned:
+            self._physically_compact_gf(best_gf)
+            self.agent.gf = best_gf
+            self.agent.states_template = best_states
+
+        return was_pruned

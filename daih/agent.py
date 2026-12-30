@@ -1,8 +1,15 @@
 import torch
 import math
+import copy
+
 import torch.nn as nn
 from generative_model import HierarchicalGraphRSSM
-import preprocessing, belief as belief, policy 
+import preprocessing, belief as belief, policy
+
+from offline_learning import OfflineLearner
+from overfitting_pruner import OverfittingPruner
+from underfitting_expander import UnderfittingExpander
+from checkpoint_manager import AgentSnapshot
 
 class Agent_DAIH(nn.Module):
     def __init__(
@@ -34,6 +41,15 @@ class Agent_DAIH(nn.Module):
         self.min_policies = min_policies
         self.max_policies = max_policies
         self.pool_scale = pool_scale
+
+        self.latent_dim = latent_dim
+        self.mlp_hidden_dim = mlp_hidden_dim
+        self.in_mlp_layers = in_mlp_layers
+        self.out_mlp_layers = out_mlp_layers
+        self.enc_gnn_layers = enc_gnn_layers
+        self.pred_gnn_layers = pred_gnn_layers
+        self.gru_layers = gru_layers
+        self.predict_motor = predict_motor
 
         self.h_gru_list = None          # Persistent GRU temporal memory
         self.selected_next_h = None     # GRU memory from the best policy
@@ -318,76 +334,86 @@ class Agent_DAIH(nn.Module):
         return total_F.item(), best_G, motor_actions
 
     
-    
     def offline(
         self,
         train_sequences: list,
-        val_sequences: list,
+        val_sequences: list | None = None,
         lr: float = 1e-3,
         batch_size: int = 32,
-        diag_steps: int = 20,
-        f_min_target: float = 10.0,
-        stagnation_tol: float = 0.05,
-        overfit_ratio_threshold: float = 1.25,
-        prune_tolerance: float = 0.05,
-        prune_step_ratio: float = 0.10,
         max_epochs: int = 100,
         tol_conv: float = 1e-4,
-    ):
-        """
-        Runs and configures offline learning of the generative model.
+        patience: int = 5,
+        max_expansions: int = 2,
+        min_gain_ratio: float = 0.05,
+        prune_step_ratio: float = 0.10,
+        prune_tolerance: float = 0.05,
+        overfit_ratio_threshold: float = 1.25,
+    ) -> dict:
+        """Orchestrates self-adaptive offline learning."""
 
-        Phase 1: sequential replay with gradient accumulation
-                over mini-batches.
-        Phase 2: overfitting / underfitting diagnostics,
-                Taylor pruning or structural expansion.
-        """
+        expander = UnderfittingExpander(agent=self)
+        snapshot = AgentSnapshot(agent=self)
+        full_history = {"cycles": []}
+        best_f_val = None
 
-        from offline_learning import OfflineLearner
+        for cycle in range(max_expansions + 1):
+            print(f"\n=== [Offline] Cycle {cycle + 1}/{max_expansions + 1} ===")
 
-        if batch_size < 1:
-            raise ValueError("batch_size must be greater than or equal to 1.")
+            # Save snapshot before modification
+            snapshot.save()
 
-        if stagnation_tol < 0:
-            raise ValueError("stagnation_tol cannot be negative.")
-
-        # Create the learner if it does not exist yet
-        if not hasattr(self, "offline_learner") or self.offline_learner is None:
-            self.offline_learner = OfflineLearner(
-                agent=self,
-                lr=lr,
-                batch_size=batch_size,
-                diag_steps=diag_steps,
-                f_min_target=f_min_target,
-                stagnation_tol=stagnation_tol,
-                overfit_ratio_threshold=overfit_ratio_threshold,
-                prune_tolerance=prune_tolerance,
-                prune_step_ratio=prune_step_ratio,
+            # 1. Phase 1: Train on the current architecture
+            learner = OfflineLearner(agent=self, lr=lr, batch_size=batch_size)
+            cycle_history = learner.train_until_convergence(
+                train_sequences=train_sequences,
+                val_sequences=val_sequences,
+                max_epochs=max_epochs,
+                tol_conv=tol_conv,
+                patience=patience,
             )
 
-        else:
-            # Update parameters if offline() is called again
-            self.offline_learner.lr = lr
-            self.offline_learner.batch_size = batch_size
-            self.offline_learner.diag_steps = diag_steps
-            self.offline_learner.f_min_target = f_min_target
-            self.offline_learner.stagnation_tol = stagnation_tol
-            self.offline_learner.overfit_ratio_threshold = overfit_ratio_threshold
-            self.offline_learner.prune_tolerance = prune_tolerance
-            self.offline_learner.prune_step_ratio = prune_step_ratio
+            final_f_train = cycle_history["train_f"][-1]
+            was_pruned = False
 
-            # Rebuild the optimizer with the current parameters
-            self.offline_learner._rebuild_optimizer()
+            # 2. Phase 2A: Pruning (forced after expansion to clean up excess capacity, or if overfitting)
+            if val_sequences:
+                pruner = OverfittingPruner(
+                    agent=self,
+                    prune_step_ratio=prune_step_ratio,
+                    prune_tolerance=prune_tolerance,
+                    overfit_ratio_threshold=overfit_ratio_threshold,
+                )
+                was_pruned = pruner.run(
+                    val_sequences=val_sequences,
+                    f_train=None if cycle > 0 else final_f_train,
+                )
+                cycle_history["was_pruned"] = was_pruned
+                curr_f_val = learner.evaluate(val_sequences)
+            else:
+                curr_f_val = final_f_train
 
-        # Run offline learning
-        self.offline_learner.train_offline(
-            train_sequences=train_sequences,
-            val_sequences=val_sequences,
-            max_epochs=max_epochs,
-            tol_conv=tol_conv,
-        )
+            # 3. Check performance gain after an expansion (cycles > 0)
+            if cycle > 0 and best_f_val is not None:
+                rel_gain = (best_f_val - curr_f_val) / (abs(best_f_val) + 1e-8)
+                if rel_gain < min_gain_ratio:
+                    print(
+                        f"[Offline] Insufficient expansion gain ({rel_gain:.2%} < {min_gain_ratio:.2%}). "
+                        "Restoring previous optimal architecture."
+                    )
+                    snapshot.restore()
+                    break
+                print(f"[Offline] Expansion validated ({rel_gain:.2%} gain on F_val).")
 
-        # Reset GRU memory after training
+            best_f_val = curr_f_val
+            full_history["cycles"].append(cycle_history)
+
+            # 4. Stopping condition or Phase 2B (Expansion)
+            if (cycle == 0 and was_pruned) or cycle >= max_expansions:
+                print("[Offline] Structural balance reached (neither underfitting nor overfitting).")
+                break
+
+            expander.run()
+
         self.h_gru_list = None
         self.selected_next_h = None
-
+        return full_history

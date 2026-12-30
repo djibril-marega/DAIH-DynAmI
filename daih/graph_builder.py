@@ -95,6 +95,19 @@ def rebuild_graph_structure(gf: nn.Module, states_template: dict, observations_t
                         nn.Linear(latent_dim, flat_dim, device=device, dtype=dtype),
                     )
 
+    # Cleaning up group adapters that may have been deleted
+    valid_state_keys = {key for _, _, key in new_state_node_paths}
+    for stale_key in list(gf.in_adapters.keys()):
+        if stale_key not in valid_state_keys:
+            del gf.in_adapters[stale_key]
+    for mlp_dict in out_module_dicts:
+        for stale_key in list(mlp_dict.keys()):
+            if stale_key.startswith("observation__"):
+                continue
+            if stale_key not in valid_state_keys:
+                del mlp_dict[stale_key]
+
+
     # 2. Re-index observations (Layer 0)
     for obs_name, obs_mod in observations_template.items():
         key = f"observation__{obs_name}"
