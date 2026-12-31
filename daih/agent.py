@@ -1,10 +1,9 @@
 import torch
 import math
-import copy
 
 import torch.nn as nn
-from generative_model import HierarchicalGraphRSSM
-import preprocessing, belief as belief, policy
+from .generative_model import HierarchicalGraphRSSM
+from . import preprocessing, belief as belief, policy
 
 from .offline_learning import OfflineLearner
 from .overfitting_pruner import OverfittingPruner
