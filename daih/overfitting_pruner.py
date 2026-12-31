@@ -4,9 +4,9 @@ from typing import Any, Sequence
 import torch
 import torch.nn as nn
 
-from state import GeneralizedMatrixNormal
-from generative_model import HierarchicalGraphRSSM
-from model import init_world_states
+from .state import GeneralizedMatrixNormal
+from .generative_model import HierarchicalGraphRSSM
+from .model import init_world_states
 
 # Shared architectural keys used to re-instantiate HierarchicalGraphRSSM
 GF_ARCH_KEYS = (

@@ -1,7 +1,7 @@
 import torch
 from torch.distributions import Distribution, constraints
-from state import GeneralizedMatrixNormal
-from observation import ObservationModality
+from .state import GeneralizedMatrixNormal
+from .observation import ObservationModality
 
 def init_observations(observations_config: dict, default_precision: float = 1.0) -> dict:
     """

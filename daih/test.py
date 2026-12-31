@@ -1,8 +1,8 @@
 import torch
-from model import init_world_states, init_observations
-from generative_model import HierarchicalGraphRSSM
-from agent import Agent_DAIH
-from preference_model import ExampleTargetPreference
+from .model import init_world_states, init_observations
+from .generative_model import HierarchicalGraphRSSM
+from .agent import Agent_DAIH
+from .preference_model import ExampleTargetPreference
 
 # =====================================================================
 # EXEMPLE D'UTILISATION

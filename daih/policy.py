@@ -1,6 +1,6 @@
 import torch
 import torch.nn as nn
-import preprocessing
+from . import preprocessing
 
 def compute_pool_size(dist, min_policies: int = 1, max_policies: int = 10, scale_factor: float = 1.0) -> int:
     """

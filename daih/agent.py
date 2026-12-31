@@ -6,10 +6,10 @@ import torch.nn as nn
 from generative_model import HierarchicalGraphRSSM
 import preprocessing, belief as belief, policy
 
-from offline_learning import OfflineLearner
-from overfitting_pruner import OverfittingPruner
-from underfitting_expander import UnderfittingExpander
-from checkpoint_manager import AgentSnapshot
+from .offline_learning import OfflineLearner
+from .overfitting_pruner import OverfittingPruner
+from .underfitting_expander import UnderfittingExpander
+from .checkpoint_manager import AgentSnapshot
 
 class Agent_DAIH(nn.Module):
     def __init__(

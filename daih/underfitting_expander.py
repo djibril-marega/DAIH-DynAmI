@@ -4,8 +4,8 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from state import GeneralizedMatrixNormal
-from graph_builder import rebuild_graph_structure
+from .state import GeneralizedMatrixNormal
+from .graph_builder import rebuild_graph_structure
 
 
 class UnderfittingExpander:

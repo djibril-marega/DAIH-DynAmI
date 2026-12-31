@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 from typing import Any
-from state import GeneralizedMatrixNormal
+from .state import GeneralizedMatrixNormal
 
 
 class AgentSnapshot:
