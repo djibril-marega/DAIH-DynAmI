@@ -266,28 +266,31 @@ class OverfittingPruner:
             **gf_kwargs,
         )
 
-        old_state_dict = old_gf.state_dict()
-        new_state_dict = new_gf.state_dict()
+        # Transfer learned parameters only. Structural buffers (especially
+        # ``edge_top_down``) are rebuilt from ``new_states`` by the new
+        # HierarchicalGraphRSSM constructor and MUST NOT be copied from the
+        # old architecture: pruning can remove/reorder nodes, making the old
+        # edge indices invalid for the candidate graph.
+        old_parameters = dict(old_gf.named_parameters())
 
         with torch.no_grad():
-            for name, new_tensor in new_state_dict.items():
-                if name not in old_state_dict:
+            for name, new_param in new_gf.named_parameters():
+                old_param = old_parameters.get(name)
+                if old_param is None:
                     continue
 
-                old_tensor = old_state_dict[name].detach().clone()
+                old_tensor = old_param.detach().clone()
                 if name in weight_masks:
                     old_tensor = old_tensor * weight_masks[name].to(old_tensor.dtype)
 
-                if old_tensor.shape == new_tensor.shape:
-                    new_state_dict[name].copy_(old_tensor)
-                elif old_tensor.ndim == new_tensor.ndim:
+                if old_tensor.shape == new_param.shape:
+                    new_param.copy_(old_tensor)
+                elif old_tensor.ndim == new_param.ndim:
                     slices = tuple(
                         slice(0, min(o, n))
-                        for o, n in zip(old_tensor.shape, new_tensor.shape)
+                        for o, n in zip(old_tensor.shape, new_param.shape)
                     )
-                    new_state_dict[name][slices].copy_(old_tensor[slices])
-
-        new_gf.load_state_dict(new_state_dict)
+                    new_param[slices].copy_(old_tensor[slices])
         return new_gf, new_states
 
     @staticmethod
