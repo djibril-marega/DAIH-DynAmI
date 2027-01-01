@@ -205,13 +205,14 @@ Training proceeds until the configured convergence conditions are reached, subje
 
 When validation free energy, $F_{\mathrm{val}}$, diverges excessively from training free energy, $F_{\mathrm{train}}$, `OverfittingPruner` identifies structural elements with low estimated influence and removes them progressively.
 
-The Taylor influence estimates are:
+#### Taylor influence scores
+
+The pruner estimates the influence of each structural element using first-order Taylor scores.
 
 **Weights** $\omega$:
 
 $$
-\Delta \mathcal{F}
-\approx
+S_\omega =
 \left|
 \frac{\partial \mathcal{F}}{\partial \omega}\cdot\omega
 \right|
@@ -220,14 +221,97 @@ $$
 **Internal states** $\mu_n$, excluding layer 1:
 
 $$
-\Delta \mathcal{F}
-\approx
+S_{\mu_n} =
 \left|
 \frac{\partial \mathcal{F}}{\partial \mu_n}
 \right|
 $$
 
-Elements with the lowest influence scores are removed in progressive quantile-based steps. Pruning continues only while validation free energy remains within the configured tolerance, `prune_tolerance`. The process is followed by physical compaction of inactive neurons and states rather than leaving only zero-valued structures in the model.
+A low score indicates that a small change or removal of the corresponding element is estimated to have a relatively small first-order effect on free energy. These scores are estimates of local influence, not guarantees that removing an element will leave model behavior unchanged. The validation evaluation after each pruning trial remains the final acceptance criterion.
+
+#### Why quantile-based pruning uses sampling
+
+The complete collection of Taylor scores can contain millions of values. Concatenating every score into one large tensor solely to calculate a quantile can consume substantial memory and may cause operations such as `torch.quantile` to fail on very large tensors.
+
+Instead, the pruner estimates the global score quantile from a representative sample. The sample budget is distributed proportionally to the number of scores in each non-empty weight or state tensor. This preserves the relative contribution of large and small tensors to the global score distribution. Scores are sampled with replacement when a tensor is larger than its allocation; the sample is transferred to CPU in `float32` for quantile calculation. The resulting threshold is then applied to **all original Taylor scores**, not only to sampled values. Sampling therefore limits the cost of estimating the threshold; it does not limit which parameters or states can be pruned.
+
+#### Statistical reference: Dvoretzky–Kiefer–Wolfowitz inequality
+
+The sampling strategy is motivated by the Dvoretzky–Kiefer–Wolfowitz (DKW) inequality. For an independent sample of size $n$ drawn from a distribution with cumulative distribution function $F$, and its empirical cumulative distribution function $F_n$, the inequality states:
+
+$$
+\Pr\left(
+\sup_x \left|F_n(x)-F(x)\right| > \varepsilon
+\right)
+\leq 2e^{-2n\varepsilon^2}
+$$
+
+For a desired confidence level $1-\delta$, it is sufficient to choose:
+
+$$
+\boxed{
+n \geq
+\frac{\ln(2/\delta)}{2\varepsilon^2}
+}
+$$
+
+Here, $\varepsilon$ is the maximum tolerated absolute error between the empirical and true cumulative probabilities, and $\delta$ is the probability of exceeding that error. This is a uniform bound on the empirical CDF (and therefore on quantile rank/probability); it is **not** a direct bound on the numerical distance between two quantile values. Translating rank error into a numerical threshold error also depends on the density and shape of the score distribution near the target quantile.
+
+For example, with $\varepsilon=0.01$ and $\delta=0.01$ (99% confidence), the bound gives:
+
+$$
+n \geq
+\frac{\ln(200)}{2(0.01)^2}
+\approx 26\,492
+$$
+
+This provides a statistical reference for choosing sample sizes. The implementation additionally uses an adaptive empirical stopping rule, described below. It does not claim that the stability test itself is a formal DKW confidence guarantee.
+
+#### Adaptive quantile estimation
+
+For each pruning step, the quantile estimator:
+
+1. Starts with `quantile_initial_samples` scores (default: 1,000).
+2. Rebuilds a representative global sample, with proportional allocation across score tensors, and computes the requested quantile.
+3. Doubles the sample size and estimates the quantile again.
+4. Compares successive threshold estimates using the relative change:
+
+$$
+r =
+\frac{|T_{2n}-T_n|}
+{\max(|T_{2n}|,|T_n|,10^{-12})}
+$$
+
+5. Considers an estimate stable when $r$ is no greater than `quantile_relative_tolerance` (default: $10^{-3}$, or 0.1%). It stops after `quantile_stable_checks` consecutive stable comparisons (default: 2).
+6. If stability is not reached, stops at the configured sample cap and uses the last estimate. This avoids spending unbounded time or memory trying to resolve an unfavourable score distribution.
+
+The sample cap is:
+
+$$
+\boxed{
+n_{\max} =
+\min\left(
+N,\;
+\left\lfloor p_{\max}N \right\rfloor,\;
+n_{\mathrm{absolute}}
+\right)
+}
+$$
+
+where $N$ is the total number of Taylor scores, $p_{\max}$ is `quantile_max_sample_fraction` (default: 5%), and $n_{\mathrm{absolute}}$ is `quantile_max_samples` (default: 1,000,000). The initial sample size and all these limits can be configured when constructing `OverfittingPruner`.
+
+The relative-stability test is a practical stopping heuristic: it checks whether additional sampling is still changing the estimated threshold materially. It is not, by itself, a proof that the threshold is within a specified numerical error. The DKW inequality gives the statistical context for sample-size selection, while the adaptive check can stop earlier when the observed threshold is already stable. If the cap is reached, the log reports the number and fraction of scores sampled.
+
+#### Applying the threshold and validating each pruning step
+
+For a requested quantile $q$, the estimated threshold $T_q$ is applied to every original score:
+
+- Weight entries with $S_\omega \leq T_q$ are marked for removal.
+- State entities with $S_{\mu_n} \leq T_q$ are marked for removal, except for layer 1.
+
+The pruner then rebuilds a candidate architecture and evaluates it on the validation sequences. Quantile pruning proceeds in progressive steps controlled by `prune_step_ratio` (default: 0.10): for example, 10%, 20%, 30%, and so on. A candidate is retained only while its validation free energy remains within the configured relative degradation margin, `prune_tolerance` (default: 5%) compared with the initial validation free energy. If a candidate exceeds that limit, the last valid architecture is kept.
+
+Finally, inactive neurons and states are physically compacted in the rebuilt architecture rather than being left as zero-valued structures. Thus, sampling is used only to estimate the global threshold efficiently; the complete score collection is still considered when creating each pruning candidate, and validation performance decides whether that candidate is accepted.
 
 ### Underfitting reduction: structural expansion
 

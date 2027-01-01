@@ -48,16 +48,36 @@ class OverfittingPruner:
         prune_step_ratio: float = 0.10,
         prune_tolerance: float = 0.05,
         overfit_ratio_threshold: float = 1.25,
+        quantile_initial_samples: int = 1_000,
+        quantile_max_sample_fraction: float = 0.05,
+        quantile_max_samples: int = 1_000_000,
+        quantile_relative_tolerance: float = 1e-3,
+        quantile_stable_checks: int = 2,
     ) -> None:
         if not 0.0 < prune_step_ratio < 1.0:
             raise ValueError("prune_step_ratio must be in (0, 1).")
         if prune_tolerance < 0.0:
             raise ValueError("prune_tolerance cannot be negative.")
+        if quantile_initial_samples < 1:
+            raise ValueError("quantile_initial_samples must be >= 1.")
+        if not 0.0 < quantile_max_sample_fraction <= 1.0:
+            raise ValueError("quantile_max_sample_fraction must be in (0, 1].")
+        if quantile_max_samples < 1:
+            raise ValueError("quantile_max_samples must be >= 1.")
+        if quantile_relative_tolerance < 0.0:
+            raise ValueError("quantile_relative_tolerance cannot be negative.")
+        if quantile_stable_checks < 1:
+            raise ValueError("quantile_stable_checks must be >= 1.")
 
         self.agent = agent
         self.prune_step_ratio = prune_step_ratio
         self.prune_tolerance = prune_tolerance
         self.overfit_ratio_threshold = overfit_ratio_threshold
+        self.quantile_initial_samples = int(quantile_initial_samples)
+        self.quantile_max_sample_fraction = float(quantile_max_sample_fraction)
+        self.quantile_max_samples = int(quantile_max_samples)
+        self.quantile_relative_tolerance = float(quantile_relative_tolerance)
+        self.quantile_stable_checks = int(quantile_stable_checks)
 
     def _get_gf_kwargs(self) -> dict[str, Any]:
         """Automatically extracts architectural hyperparameters from `agent.gf` or `agent`."""
@@ -353,6 +373,163 @@ class OverfittingPruner:
                         nxt.weight = nn.Parameter(nxt.weight[:, keep].clone())
                         nxt.in_features = len(keep)
 
+
+    @staticmethod
+    def _sample_global_scores(
+        score_dicts: Sequence[dict[Any, torch.Tensor]],
+        sample_size: int,
+    ) -> tuple[torch.Tensor, int]:
+        """
+        Draws a global representative sample, allocating the budget in
+        proportion to each score tensor's number of elements.
+
+        Sampling is performed with replacement for large tensors. The full
+        tensor is retained when its allocation covers all its elements.
+        Returned sample is moved to CPU float32 for quantile calculation.
+        """
+        score_tensors = [
+            score.detach().reshape(-1)
+            for score_dict in score_dicts
+            for score in score_dict.values()
+            if score.numel() > 0
+        ]
+        if not score_tensors:
+            return torch.empty(0, dtype=torch.float32), 0
+
+        total_elements = sum(t.numel() for t in score_tensors)
+        sample_size = min(max(1, int(sample_size)), total_elements)
+
+        if sample_size == total_elements:
+            parts = [t.to(device="cpu", dtype=torch.float32) for t in score_tensors]
+        else:
+            raw = [sample_size * t.numel() / total_elements for t in score_tensors]
+            allocations = [int(x) for x in raw]
+            # Largest-remainder allocation, while ensuring every non-empty
+            # tensor contributes when the budget permits it.
+            if sample_size >= len(score_tensors):
+                allocations = [max(1, n) for n in allocations]
+            allocated = sum(allocations)
+
+            if allocated > sample_size:
+                order = sorted(
+                    range(len(allocations)),
+                    key=lambda i: allocations[i] - raw[i],
+                    reverse=True,
+                )
+                for i in order:
+                    while allocated > sample_size and allocations[i] > 1:
+                        allocations[i] -= 1
+                        allocated -= 1
+            elif allocated < sample_size:
+                order = sorted(
+                    range(len(allocations)),
+                    key=lambda i: raw[i] - allocations[i],
+                    reverse=True,
+                )
+                cursor = 0
+                while allocated < sample_size:
+                    i = order[cursor % len(order)]
+                    if allocations[i] < score_tensors[i].numel():
+                        allocations[i] += 1
+                        allocated += 1
+                    cursor += 1
+
+            parts = []
+            for tensor, count in zip(score_tensors, allocations):
+                if count <= 0:
+                    continue
+                if count >= tensor.numel():
+                    sampled = tensor
+                else:
+                    indices = torch.randint(
+                        0, tensor.numel(), (count,), device=tensor.device
+                    )
+                    sampled = tensor.index_select(0, indices)
+                parts.append(sampled.to(device="cpu", dtype=torch.float32))
+
+        sample = torch.cat(parts)
+        sample = sample[torch.isfinite(sample)]
+        if sample.numel() == 0:
+            raise ValueError(
+                "Taylor scores contain no finite values for quantile estimation."
+            )
+        return sample, total_elements
+
+    @staticmethod
+    def _estimate_quantile_adaptively(
+        weight_scores: dict[str, torch.Tensor],
+        state_scores: dict[tuple[str, str], torch.Tensor],
+        fraction: float,
+        *,
+        initial_samples: int = 1_000,
+        max_sample_fraction: float = 0.05,
+        max_samples: int = 1_000_000,
+        relative_tolerance: float = 1e-3,
+        stable_checks_required: int = 2,
+    ) -> tuple[float, int, int, bool]:
+        """
+        Estimates a quantile by progressively doubling a representative
+        sample. Stops after repeated relative stability or at the hard cap.
+
+        The cap is 5% of the total score population by default. This is a
+        resource guard, not a statistical guarantee; if stability is not
+        reached, the last estimate is used and reported.
+        """
+        if not 0.0 < max_sample_fraction <= 1.0:
+            raise ValueError("max_sample_fraction must be in (0, 1].")
+        if not 0.0 < fraction < 1.0:
+            raise ValueError("fraction must be in (0, 1).")
+
+        score_tensors = [
+            score for d in (weight_scores, state_scores)
+            for score in d.values() if score.numel() > 0
+        ]
+        total = sum(score.numel() for score in score_tensors)
+        if total == 0:
+            raise ValueError("No Taylor scores available for quantile estimation.")
+
+        # Strict percentage cap, except that a population smaller than 20
+        # cannot provide even one sample while remaining under 5%.
+        if max_samples < 1:
+            raise ValueError("max_samples must be >= 1.")
+        cap = min(
+            total,
+            max(1, int(total * max_sample_fraction)),
+            int(max_samples),
+        )
+        current_size = min(cap, max(1, int(initial_samples)))
+        previous_threshold = None
+        stable_checks = 0
+        last_threshold = None
+        used_samples = 0
+
+        while True:
+            sample, _ = OverfittingPruner._sample_global_scores(
+                (weight_scores, state_scores), current_size
+            )
+            threshold = float(torch.quantile(sample, fraction).item())
+            used_samples = int(sample.numel())
+
+            if previous_threshold is not None:
+                scale = max(
+                    abs(previous_threshold), abs(threshold), 1e-12
+                )
+                relative_change = abs(threshold - previous_threshold) / scale
+                if relative_change <= relative_tolerance:
+                    stable_checks += 1
+                else:
+                    stable_checks = 0
+
+                if stable_checks >= stable_checks_required:
+                    return threshold, used_samples, total, True
+
+            last_threshold = threshold
+            if current_size >= cap:
+                return last_threshold, used_samples, total, False
+
+            previous_threshold = threshold
+            current_size = min(cap, current_size * 2)
+
     def run(
         self,
         val_sequences: Sequence[Sequence[Any]],
@@ -390,18 +567,29 @@ class OverfittingPruner:
         if not weight_scores and not state_scores:
             return False
 
-        all_scores = torch.cat(
-            [s.reshape(-1) for s in weight_scores.values() if s.numel() > 0]
-            + [s.reshape(-1) for s in state_scores.values() if s.numel() > 0]
-        )
-
         best_gf = gf
         best_states = states_template
         was_pruned = False
 
         fraction = self.prune_step_ratio
         while fraction < 1.0:
-            threshold = torch.quantile(all_scores, fraction).item()
+            threshold, sample_count, total_score_count, stable = (
+                self._estimate_quantile_adaptively(
+                    weight_scores,
+                    state_scores,
+                    fraction,
+                    initial_samples=self.quantile_initial_samples,
+                    max_sample_fraction=self.quantile_max_sample_fraction,
+                    max_samples=self.quantile_max_samples,
+                    relative_tolerance=self.quantile_relative_tolerance,
+                    stable_checks_required=self.quantile_stable_checks,
+                )
+            )
+            print(
+                f"[OverfittingPruner] Quantile sample: "
+                f"{sample_count:,}/{total_score_count:,} "
+                f"({sample_count / total_score_count:.2%})"
+            )
 
             candidate_w_masks = {
                 name: (score > threshold) for name, score in weight_scores.items()
